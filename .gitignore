@@ -1,0 +1,11 @@
+# Runtime WinDetox log files
+*_WinDetox_Log_*.txt
+*_Maintenance_Log_*.txt
+*.log
+
+# Local development & AI workspace files
+/AGENTS.md
+/GEMINI.md
+/Backlog.md
+/.agents/
+/.agent/

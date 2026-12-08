@@ -1,0 +1,298 @@
+$ErrorActionPreference = "Stop"
+$repoRoot      = Split-Path -Parent $PSScriptRoot
+$scriptPath    = Join-Path $repoRoot "windetox.ps1"
+$readmePath    = Join-Path $repoRoot "README.md"
+$licensePath   = Join-Path $repoRoot "LICENSE"
+$gitignorePath = Join-Path $repoRoot ".gitignore"
+$workflowPath  = Join-Path $repoRoot ".github\workflows\release.yml"
+
+$failCount = 0
+$passCount = 0
+function Assert-True {
+    param([bool]$Condition, [string]$Desc)
+    if ($Condition) {
+        Write-Host "  [PASS] $Desc" -ForegroundColor Green
+        $script:passCount++
+    } else {
+        Write-Host "  [FAIL] $Desc" -ForegroundColor Red
+        $script:failCount++
+    }
+}
+
+Write-Host "=== WinDetox Verification Suite in PowerShell $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition)) ===" -ForegroundColor Cyan
+
+# 1. AST Parse with 0 errors
+$tokens = $null
+$parseErrors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$parseErrors)
+Assert-True ($parseErrors.Count -eq 0) "AST parse of windetox.ps1 succeeded with 0 errors (found: $($parseErrors.Count))"
+
+# 2. Extract and load core helper functions from AST
+$fnDefs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
+$requiredFunctions = @(
+    "Write-Log",
+    "Get-VolumeCachePlan",
+    "Get-SystemDriveFreeBytes",
+    "Format-ByteSize",
+    "Format-FreeSpaceDelta",
+    "Get-InternalFixedVolumes",
+    "Invoke-SafeFolderSweep",
+    "Get-WuDownloadCacheCleanupPolicy",
+    "Parse-DismAnalyzeOutput",
+    "Get-WslVersionState",
+    "Test-IsServicingRebootPending",
+    "Invoke-DefenderSignatureUpdateWithTimeout",
+    "Write-SystemLogHeader",
+    "Read-CbsSfcProgressChunk",
+    "Get-SfcSpeedAssessment",
+    "Invoke-SfcWithCbsAnalysis"
+)
+foreach ($fnName in $requiredFunctions) {
+    $def = $fnDefs | Where-Object { $_.Name -eq $fnName } | Select-Object -First 1
+    Assert-True ($null -ne $def) "Function '$fnName' found in AST"
+    if ($def) {
+        Invoke-Expression $def.Extent.Text
+    }
+}
+
+# 3. Verify 4-group Show-MaintenanceMenu defaults
+$menuFn = ($fnDefs | Where-Object { $_.Name -eq "Show-MaintenanceMenu" } | Select-Object -First 1).Extent.Text
+foreach ($checkedKey in @("Updates", "WindowsUpdate", "WuDrivers", "DefenderUpdates", "StoreUpdates", "OfficeUpdates", "WingetUpdates", "DiskStorage", "DiskCleanup", "TempCacheSweep", "SsdRetrim", "SystemHealth", "NtfsScan", "DismCheck", "SfcScan")) {
+    Assert-True ($menuFn -match "Key\s*=\s*`"$checkedKey`"[^\r\n]*Checked\s*=\s*\`$true;\s*Default\s*=\s*\`$true") "Menu row '$checkedKey' is Checked=`$true & Default=`$true"
+}
+foreach ($uncheckedKey in @("Advanced", "WslUpdate", "WinSxsCleanup")) {
+    Assert-True ($menuFn -match "Key\s*=\s*`"$uncheckedKey`"[^\r\n]*Checked\s*=\s*\`$false;\s*Default\s*=\s*\`$false") "Menu row '$uncheckedKey' is Checked=`$false & Default=`$false"
+}
+
+# 4. Verify Write-Log indentation preservation, newline flattening, and clean header
+$LogFile = Join-Path $env:TEMP ("windetox_verify_log_" + [guid]::NewGuid().ToString("N") + ".txt")
+try {
+    Write-SystemLogHeader
+    Write-Log -Message "  Indented sub-item`r`nSecond line" -Type "INFO"
+    $lines = @(Get-Content -LiteralPath $LogFile)
+    Assert-True (($lines[0] -match 'System: ') -and ($lines[0] -notmatch 'NativeVHDX')) "Write-SystemLogHeader writes clean system header without NativeVHDX"
+    Assert-True ($lines[1] -match '\[INFO\]   Indented sub-item \| Second line$') "Write-Log preserves 2-space sub-item indentation while flattening newlines"
+} finally {
+    Remove-Item -LiteralPath $LogFile -Force -ErrorAction SilentlyContinue
+}
+
+# 5. Verify Test-IsServicingRebootPending
+$Global:RebootReasons = @("Windows Update requires a reboot")
+$srvSim = Test-IsServicingRebootPending
+Assert-True ($srvSim.Pending -and ($srvSim.Summary -match "Windows Update installed in current run requires reboot")) "Test-IsServicingRebootPending detects current-run Windows Update reboot"
+$Global:RebootReasons = @()
+
+# 6. Verify 0s WSL pre-check
+$wslFnText = ($fnDefs | Where-Object { $_.Name -eq "Get-WslVersionState" } | Select-Object -First 1).Extent.Text
+Assert-True ($wslFnText -match 'Lxss' -and $wslFnText -match 'StandardInput\.Close') "Get-WslVersionState includes Lxss pre-check and closes StandardInput"
+
+# 7. Verify Get-WuDownloadCacheCleanupPolicy & Invoke-SafeFolderSweep (24h cutoff, protected files, locked files, NTFS junctions)
+$cutoff = (Get-Date).AddHours(-24)
+Assert-True (-not (Get-WuDownloadCacheCleanupPolicy -ServicingRebootPending $true -ServicingRebootSummary "CBS\RebootPending" -WindowsUpdateTaskStatus "Success" -Cutoff24h $cutoff).AllowCleanup) "WU cache policy blocks cleanup on pending servicing reboot"
+Assert-True (-not (Get-WuDownloadCacheCleanupPolicy -ServicingRebootPending $false -WindowsUpdateTaskStatus "Warning" -Cutoff24h $cutoff).AllowCleanup) "WU cache policy blocks cleanup on Windows Update Warning"
+Assert-True (-not (Get-WuDownloadCacheCleanupPolicy -ServicingRebootPending $false -WindowsUpdateTaskStatus "Failed" -Cutoff24h $cutoff).AllowCleanup) "WU cache policy blocks cleanup on Windows Update Failed"
+$pImmediate = Get-WuDownloadCacheCleanupPolicy -ServicingRebootPending $false -WindowsUpdateTaskStatus "Success" -Cutoff24h $cutoff
+Assert-True ($pImmediate.AllowCleanup -and ($null -eq $pImmediate.OlderThan)) "WU cache policy allows immediate sweep when Windows Update succeeded without pending reboot"
+$p24h = Get-WuDownloadCacheCleanupPolicy -ServicingRebootPending $false -WindowsUpdateTaskStatus "" -Cutoff24h $cutoff
+Assert-True ($p24h.AllowCleanup -and ($null -ne $p24h.OlderThan)) "WU cache policy applies 24h safety cutoff when Windows Update did not run"
+
+$sweepDir  = Join-Path $env:TEMP ("windetox_sweep_test_" + [guid]::NewGuid().ToString("N"))
+$targetDir = Join-Path $env:TEMP ("windetox_junc_target_" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $sweepDir -Force | Out-Null
+New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+$oldFile  = Join-Path $sweepDir "old.tmp"
+$protFile = Join-Path $sweepDir "windetox_keep.tmp"
+$lockFile = Join-Path $sweepDir "locked.tmp"
+$targFile = Join-Path $targetDir "inside_junction.txt"
+$juncDir  = Join-Path $sweepDir "junction_link"
+[System.IO.File]::WriteAllBytes($oldFile,  (New-Object byte[] 1024))
+[System.IO.File]::WriteAllBytes($protFile, (New-Object byte[] 512))
+[System.IO.File]::WriteAllBytes($lockFile, (New-Object byte[] 512))
+[System.IO.File]::WriteAllText($targFile, "do not delete")
+(Get-Item -LiteralPath $oldFile).LastWriteTime  = (Get-Date).AddHours(-48)
+(Get-Item -LiteralPath $protFile).LastWriteTime = (Get-Date).AddHours(-48)
+(Get-Item -LiteralPath $lockFile).LastWriteTime = (Get-Date).AddHours(-48)
+cmd.exe /c "mklink /J `"$juncDir`" `"$targetDir`"" | Out-Null
+
+$lockHandle = [System.IO.File]::Open($lockFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+try {
+    $swRes = Invoke-SafeFolderSweep -Path $sweepDir -OlderThan $cutoff
+    Assert-True ((-not (Test-Path -LiteralPath $oldFile)) -and (Test-Path -LiteralPath $protFile) -and (Test-Path -LiteralPath $lockFile) -and (Test-Path -LiteralPath $targFile) -and ($swRes.SkippedReparse -ge 1)) "Invoke-SafeFolderSweep deletes >24h file, protects windetox_*, skips locked file, and skips NTFS junction"
+} finally {
+    $lockHandle.Dispose()
+    cmd.exe /c "rmdir `"$juncDir`"" 2>$null | Out-Null
+    Remove-Item -LiteralPath $sweepDir  -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $targetDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# 8. Verify SFC CBS.log live speed monitor & chunk reader
+Assert-True (-not (Get-SfcSpeedAssessment -ElapsedSeconds 20 -VerifiedComponents 0).IsSlow) "Get-SfcSpeedAssessment ignores initial 20s warmup"
+Assert-True (-not (Get-SfcSpeedAssessment -ElapsedSeconds 45 -VerifiedComponents 18000).IsSlow) "Get-SfcSpeedAssessment treats fast 400 comp/s scan as normal"
+Assert-True ((Get-SfcSpeedAssessment -ElapsedSeconds 46 -VerifiedComponents 0).IsSlow) "Get-SfcSpeedAssessment flags <1 batch after 46s as slow"
+Assert-True ((Get-SfcSpeedAssessment -ElapsedSeconds 50 -VerifiedComponents 600).IsSlow) "Get-SfcSpeedAssessment flags 12 comp/s (~30m left) as slow"
+Assert-True (-not (Get-SfcSpeedAssessment -ElapsedSeconds 280 -VerifiedComponents 20500).IsSlow) "Get-SfcSpeedAssessment suppresses warning near completion (<3m left)"
+
+$mockCbs = Join-Path $env:TEMP ("windetox_cbs_test_" + [guid]::NewGuid().ToString("N") + ".log")
+try {
+    [System.IO.File]::WriteAllText($mockCbs, "2026-12-07 18:00:00, Info CSI 01 [SR] Verifying 100 components`r`n2026-12-07 18:00:01, Info CSI 02 [SR] Verifying 100", [System.Text.Encoding]::UTF8)
+    [long]$off = 0
+    $c1 = Read-CbsSfcProgressChunk -CbsPath $mockCbs -Offset ([ref]$off)
+    [System.IO.File]::AppendAllText($mockCbs, " components`r`n2026-12-07 18:00:02, Info CSI 03 [SR] Repairing 0 components`r`n", [System.Text.Encoding]::UTF8)
+    $c2 = Read-CbsSfcProgressChunk -CbsPath $mockCbs -Offset ([ref]$off)
+    Assert-True ($c1.VerifiedAdded -eq 100 -and (-not $c1.SawRepairPhase) -and $c2.VerifiedAdded -eq 100 -and $c2.SawRepairPhase) "Read-CbsSfcProgressChunk buffers partial trailing lines and detects [SR] Repairing phase"
+} finally {
+    Remove-Item -LiteralPath $mockCbs -Force -ErrorAction SilentlyContinue
+}
+
+# 9. Verify script wiring, get.ps1 launcher, README.md / LICENSE / workflow invariants, zero legacy brand strings, and zero em-dashes
+$getPath   = Join-Path $repoRoot "get.ps1"
+$rawScript = [System.IO.File]::ReadAllText($scriptPath)
+Assert-True ($rawScript -notmatch "[^\x09\x0A\x0D\x20-\x7E]") "windetox.ps1 is 100% pure ASCII"
+Assert-True ($rawScript -notmatch 'NativeVHDX|Test-IsNativeVhdxBoot|Test-IsFeatureUpgradeUpdate') "Zero NativeVHDX boot references in windetox.ps1"
+Assert-True ($rawScript -match 'Invoke-DefenderSignatureUpdateWithTimeout -TimeoutSeconds 90' -and $rawScript -match 'KB2267602') "Task 1B wires 90s Defender timeout and KB2267602 fast-skip"
+Assert-True ($rawScript -match '\[ConsoleKey\]::S' -and $rawScript -match 'press \[N\] \(uncheck all\)') "SFC non-blocking [S] skip and [N] fast re-run tip wired cleanly"
+Assert-True ($rawScript -match 'Deferred SFC /scannow because DISM reported component store state') "Task 6C auto-defers SFC when DISM reported Repairable/NonRepairable"
+Assert-True ($rawScript -match 'IsNullOrWhiteSpace\(\$PSCommandPath\)' -and $rawScript -match 'SHA256SUMS\.txt') "windetox.ps1 includes in-memory (irm | iex) SHA-256 self-staging fallback"
+
+Assert-True (-not (Test-Path -LiteralPath (Join-Path $repoRoot "readme.txt"))) "Legacy readme.txt is removed"
+Assert-True (-not (Test-Path -LiteralPath (Join-Path $repoRoot "_archive"))) "Redundant _archive folder is removed"
+Assert-True (Test-Path -LiteralPath $getPath) "get.ps1 launcher exists"
+Assert-True (Test-Path -LiteralPath $readmePath) "README.md exists"
+Assert-True (Test-Path -LiteralPath $licensePath) "LICENSE exists"
+Assert-True (Test-Path -LiteralPath $gitignorePath) ".gitignore exists"
+Assert-True (Test-Path -LiteralPath $workflowPath) ".github\workflows\release.yml exists"
+
+$getTokens = $null
+$getErrors = $null
+$null = [System.Management.Automation.Language.Parser]::ParseFile($getPath, [ref]$getTokens, [ref]$getErrors)
+Assert-True ($getErrors.Count -eq 0) "AST parse of get.ps1 succeeded with 0 errors (found: $($getErrors.Count))"
+$rawGet = [System.IO.File]::ReadAllText($getPath)
+Assert-True ($rawGet -notmatch "[^\x09\x0A\x0D\x20-\x7E]") "get.ps1 is 100% pure ASCII"
+Assert-True ($rawGet -match 'Tls12' -and $rawGet -match 'SHA256SUMS\.txt' -and $rawGet -match 'Get-FileHash' -and $rawGet -match 'LOCALAPPDATA') "get.ps1 enforces TLS 1.2, SHA-256 verification, and LOCALAPPDATA staging"
+
+# End-to-end simulation of irm "https://windetox.thmoje.com" | iex (GitHub Pages text/html + SHA-256 pass & tamper rejection)
+$mockStageRoot = Join-Path $env:TEMP ("windetox_get_test_" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $mockStageRoot -Force | Out-Null
+$mockStageRoot = (Get-Item -LiteralPath $mockStageRoot).FullName
+$origLocalAppData = $env:LOCALAPPDATA
+$tcpProbe = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+$tcpProbe.Start()
+$freePort = ([System.Net.IPEndPoint]$tcpProbe.LocalEndpoint).Port
+$tcpProbe.Stop()
+$mockBaseUrl = "http://127.0.0.1:$freePort"
+$mockListener = [System.Net.HttpListener]::new()
+$mockListener.Prefixes.Add("$mockBaseUrl/")
+$mockListener.Start()
+try {
+    $env:LOCALAPPDATA = $mockStageRoot
+    $mockPayloadText = '$Global:WinDetoxLauncherTestRan = "$PSCommandPath"'
+    $mockPayloadBytes = [System.Text.Encoding]::UTF8.GetBytes($mockPayloadText)
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    $validHash = ([System.BitConverter]::ToString($sha256.ComputeHash($mockPayloadBytes)) -replace '-', '').ToLowerInvariant()
+    $sha256.Dispose()
+
+    $patchedGet = $rawGet.Replace("https://github.com/ThMoJe/windetox/releases/latest/download", $mockBaseUrl)
+    $patchedGetBytes = [System.Text.Encoding]::UTF8.GetBytes($patchedGet)
+    $validSumsBytes  = [System.Text.Encoding]::UTF8.GetBytes("$validHash  windetox.ps1`n")
+    $badSumsBytes    = [System.Text.Encoding]::UTF8.GetBytes(("0" * 64) + "  windetox.ps1`n")
+
+    $serverPs = [PowerShell]::Create().AddScript({
+        param($listener, $indexBytes, $sumsGood, $ps1Bytes, $sumsBad)
+        # Pass 1: 3 requests (/ -> index.html, /SHA256SUMS.txt, /windetox.ps1) with valid hash
+        for ($i = 0; $i -lt 3; $i++) {
+            $ctx = $listener.GetContext()
+            $p = $ctx.Request.Url.AbsolutePath
+            if ($p -eq "/") {
+                $ctx.Response.ContentType = "text/html; charset=utf-8"
+                $buf = $indexBytes
+            } elseif ($p -eq "/SHA256SUMS.txt") {
+                $ctx.Response.ContentType = "application/octet-stream"
+                $buf = $sumsGood
+            } else {
+                $ctx.Response.ContentType = "application/octet-stream"
+                $buf = $ps1Bytes
+            }
+            $ctx.Response.ContentLength64 = $buf.Length
+            $ctx.Response.OutputStream.Write($buf, 0, $buf.Length)
+            $ctx.Response.Close()
+        }
+        # Pass 2: 3 requests with tampered SHA-256
+        for ($i = 0; $i -lt 3; $i++) {
+            $ctx = $listener.GetContext()
+            $p = $ctx.Request.Url.AbsolutePath
+            if ($p -eq "/") {
+                $ctx.Response.ContentType = "text/html; charset=utf-8"
+                $buf = $indexBytes
+            } elseif ($p -eq "/SHA256SUMS.txt") {
+                $ctx.Response.ContentType = "application/octet-stream"
+                $buf = $sumsBad
+            } else {
+                $ctx.Response.ContentType = "application/octet-stream"
+                $buf = $ps1Bytes
+            }
+            $ctx.Response.ContentLength64 = $buf.Length
+            $ctx.Response.OutputStream.Write($buf, 0, $buf.Length)
+            $ctx.Response.Close()
+        }
+    }).AddArgument($mockListener).AddArgument($patchedGetBytes).AddArgument($validSumsBytes).AddArgument($mockPayloadBytes).AddArgument($badSumsBytes)
+    $asyncHandle = $serverPs.BeginInvoke()
+
+    $Global:WinDetoxLauncherTestRan = $null
+    Invoke-RestMethod -Uri "$mockBaseUrl/" | Invoke-Expression | Out-Null
+    $expectedStaged = Join-Path (Join-Path $mockStageRoot "WinDetox") "windetox.ps1"
+    $stagedExists   = Test-Path -LiteralPath $expectedStaged
+    $resolvedExpected = if ($stagedExists) { (Get-Item -LiteralPath $expectedStaged).FullName } else { $expectedStaged }
+    $resolvedActual   = if ($Global:WinDetoxLauncherTestRan -and (Test-Path -LiteralPath $Global:WinDetoxLauncherTestRan)) { (Get-Item -LiteralPath $Global:WinDetoxLauncherTestRan).FullName } else { $Global:WinDetoxLauncherTestRan }
+    Assert-True ($stagedExists -and ($resolvedActual -eq $resolvedExpected)) "irm | iex launcher downloads, SHA-256-verifies, stages, and runs windetox.ps1 with populated PSCommandPath"
+
+    Remove-Item -LiteralPath $expectedStaged -Force -ErrorAction SilentlyContinue
+    $Global:WinDetoxLauncherTestRan = $null
+    $tamperCaught = $false
+    try {
+        Invoke-RestMethod -Uri "$mockBaseUrl/" | Invoke-Expression | Out-Null
+    } catch {
+        if ($_.Exception.Message -match "SHA-256 checksum mismatch") {
+            $tamperCaught = $true
+        }
+    }
+    $leftoverTmp = @(Get-ChildItem -LiteralPath (Join-Path $mockStageRoot "WinDetox") -Filter "*.tmp" -ErrorAction SilentlyContinue)
+    Assert-True ($tamperCaught -and (-not (Test-Path -LiteralPath $expectedStaged)) -and ($leftoverTmp.Count -eq 0) -and ($null -eq $Global:WinDetoxLauncherTestRan)) "irm | iex launcher blocks tampered payload on SHA-256 mismatch and cleans up temp file"
+
+    $null = $serverPs.EndInvoke($asyncHandle)
+    $serverPs.Dispose()
+} finally {
+    $env:LOCALAPPDATA = $origLocalAppData
+    $mockListener.Stop()
+    $mockListener.Close()
+    Remove-Variable -Name WinDetoxLauncherTestRan -Scope Global -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $mockStageRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+$rawReadme = [System.IO.File]::ReadAllText($readmePath)
+Assert-True ($rawReadme -notmatch "[^\x09\x0A\x0D\x20-\x7E]") "README.md is 100% pure ASCII (zero emojis/non-ASCII)"
+Assert-True ($rawReadme -match 'releases/latest/download/windetox\.zip') "README.md includes direct latest windetox.zip download link"
+Assert-True ($rawReadme -match 'irm "https://windetox\.thmoje\.com" \| iex' -and $rawReadme -match 'releases/latest/download/get\.ps1') "README.md documents windetox.thmoje.com one-liner and direct GitHub fallback"
+
+$rawLicense = [System.IO.File]::ReadAllText($licensePath)
+Assert-True ($rawLicense -notmatch "[^\x09\x0A\x0D\x20-\x7E]" -and $rawLicense -match '^MIT License') "LICENSE is pure-ASCII standard MIT License"
+
+$rawWorkflow = [System.IO.File]::ReadAllText($workflowPath)
+Assert-True ($rawWorkflow -match 'yyyy\.MM\.dd' -and $rawWorkflow -match 'windetox\.zip' -and $rawWorkflow -match 'gh release create') "release.yml builds CalVer (vYYYY.MM.DD) windetox.zip GitHub Release"
+Assert-True ($rawWorkflow -match 'get\.ps1' -and $rawWorkflow -match 'windetox\.thmoje\.com' -and $rawWorkflow -match 'deploy-pages') "release.yml publishes get.ps1/windetox.ps1 assets and deploys windetox.thmoje.com GitHub Pages"
+
+$retiredToken = ('wu' + 'mshow')
+foreach ($checkFile in @("windetox.ps1", "get.ps1", "README.md", "LICENSE", ".gitignore", ".github\workflows\release.yml", "tests\verify_windetox.ps1", "AGENTS.md", "Backlog.md")) {
+    $fp = Join-Path $repoRoot $checkFile
+    if (Test-Path -LiteralPath $fp) {
+        $content = [System.IO.File]::ReadAllText($fp)
+        Assert-True (-not $content.Contains([string][char]0x2014)) "Zero Unicode em-dashes in $checkFile"
+        Assert-True ($content -notmatch $retiredToken) "Zero retired brand references in $checkFile"
+    }
+}
+
+if ($failCount -gt 0) {
+    Write-Host "`nFAILED $failCount check(s) ($passCount passed)!" -ForegroundColor Red
+    exit 1
+}
+Write-Host "`nALL $passCount CHECKS PASSED in $($PSVersionTable.PSEdition) $($PSVersionTable.PSVersion)!" -ForegroundColor Green
+exit 0

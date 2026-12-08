@@ -1,0 +1,182 @@
+name: Release WinDetox ZIP & Launcher
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'windetox.ps1'
+      - 'get.ps1'
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: release-windetox-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Validate & Publish CalVer Release
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate PowerShell AST syntax & formatting invariants
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          foreach ($req in @("windetox.ps1", "get.ps1", "README.md", "LICENSE")) {
+              if (-not (Test-Path -LiteralPath $req)) {
+                  throw "Required release file missing: $req"
+              }
+              $txt = [System.IO.File]::ReadAllText((Resolve-Path -LiteralPath $req).Path)
+              if ($txt.Contains([string][char]0x2014)) {
+                  throw "Disallowed Unicode em-dash found in $req"
+              }
+          }
+
+          foreach ($psFile in @("windetox.ps1", "get.ps1")) {
+              $tokens = $null
+              $parseErrors = $null
+              $scriptFull = (Resolve-Path -LiteralPath $psFile).Path
+              $null = [System.Management.Automation.Language.Parser]::ParseFile($scriptFull, [ref]$tokens, [ref]$parseErrors)
+              if ($parseErrors.Count -gt 0) {
+                  $details = ($parseErrors | ForEach-Object { "Line $($_.Extent.StartLineNumber): $($_.Message)" }) -join "; "
+                  throw "AST syntax validation failed in $psFile ($($parseErrors.Count) error(s)): $details"
+              }
+          }
+          Write-Host "AST syntax validation passed for windetox.ps1 and get.ps1 (0 errors)." -ForegroundColor Green
+
+      - name: Run automated verification suite (PS 5.1 & PS 7)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File "tests\verify_windetox.ps1"
+          if ($LASTEXITCODE -ne 0) { throw "Verification suite failed in Windows PowerShell 5.1 (exit code $LASTEXITCODE)" }
+          pwsh.exe -NoProfile -ExecutionPolicy Bypass -File "tests\verify_windetox.ps1"
+          if ($LASTEXITCODE -ne 0) { throw "Verification suite failed in PowerShell 7 (exit code $LASTEXITCODE)" }
+
+      - name: Compute CalVer tag (vYYYY.MM.DD) & build release assets
+        id: pkg
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          try {
+              $cet = [System.TimeZoneInfo]::FindSystemTimeZoneById("Romance Standard Time")
+              $nowLocal = [System.TimeZoneInfo]::ConvertTimeFromUtc([DateTime]::UtcNow, $cet)
+          } catch {
+              $nowLocal = [DateTime]::UtcNow
+          }
+          $baseTag = "v" + $nowLocal.ToString("yyyy.MM.dd")
+
+          $existingTags = @(git tag -l "$baseTag*")
+          $tag = $baseTag
+          $suffix = 2
+          while ($existingTags -contains $tag) {
+              $tag = "$baseTag.$suffix"
+              $suffix++
+          }
+          Write-Host "Selected CalVer release tag: $tag" -ForegroundColor Cyan
+
+          $stageDir = Join-Path $env:RUNNER_TEMP "windetox_stage"
+          $outDir   = Join-Path $env:RUNNER_TEMP "windetox_dist"
+          New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+          New-Item -ItemType Directory -Path $outDir   -Force | Out-Null
+
+          Copy-Item -LiteralPath "windetox.ps1" -Destination (Join-Path $stageDir "windetox.ps1") -Force
+          Copy-Item -LiteralPath "README.md"    -Destination (Join-Path $stageDir "README.md")    -Force
+          Copy-Item -LiteralPath "LICENSE"      -Destination (Join-Path $stageDir "LICENSE")      -Force
+
+          $zipPath  = Join-Path $outDir "windetox.zip"
+          $ps1Path  = Join-Path $outDir "windetox.ps1"
+          $getPath  = Join-Path $outDir "get.ps1"
+          $sumsPath = Join-Path $outDir "SHA256SUMS.txt"
+
+          Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -CompressionLevel Optimal -Force
+          Copy-Item -LiteralPath "windetox.ps1" -Destination $ps1Path -Force
+          Copy-Item -LiteralPath "get.ps1"      -Destination $getPath -Force
+
+          $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $ps1Hash = (Get-FileHash -LiteralPath $ps1Path -Algorithm SHA256).Hash.ToLowerInvariant()
+          $getHash = (Get-FileHash -LiteralPath $getPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumsLines = @(
+              "$zipHash  windetox.zip"
+              "$ps1Hash  windetox.ps1"
+              "$getHash  get.ps1"
+          ) -join "`n"
+          [System.IO.File]::WriteAllText($sumsPath, ($sumsLines + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+
+          "tag=$tag"            | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_path=$zipPath"   | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "ps1_path=$ps1Path"   | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "get_path=$getPath"   | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sums_path=$sumsPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag      = "${{ steps.pkg.outputs.tag }}"
+          $zipPath  = "${{ steps.pkg.outputs.zip_path }}"
+          $ps1Path  = "${{ steps.pkg.outputs.ps1_path }}"
+          $getPath  = "${{ steps.pkg.outputs.get_path }}"
+          $sumsPath = "${{ steps.pkg.outputs.sums_path }}"
+
+          gh release create $tag `
+            $zipPath `
+            $ps1Path `
+            $getPath `
+            $sumsPath `
+            --repo $env:GITHUB_REPOSITORY `
+            --target $env:GITHUB_SHA `
+            --title "WinDetox $tag" `
+            --generate-notes `
+            --latest
+
+  pages:
+    name: Deploy One-Line Launcher to GitHub Pages
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Stage launcher site
+        run: |
+          mkdir -p _site
+          cp get.ps1 _site/index.html
+          cp get.ps1 _site/get.ps1
+          printf 'windetox.thmoje.com\n' > _site/CNAME
+          touch _site/.nojekyll
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+      - name: Wait briefly for artifact index propagation
+        run: sleep 5
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
