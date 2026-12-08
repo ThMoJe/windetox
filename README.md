@@ -124,7 +124,7 @@ WinDetox asks all questions up front in an interactive terminal checklist (TUI),
 | `D` | Restore **Default** selection (Updates, Disk & Storage, System Health) |
 | `U` | Select **Updates** group only |
 | `N` | Select **None** (uncheck all) |
-| `Enter` | Start unattended run immediately |
+| `Enter` | Start semi-unattended run immediately |
 | `Esc` | Cancel and exit without making changes |
 
 ### Default Checklist Layout (`[x]` = on by default, `[ ]` = off by default)

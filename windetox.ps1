@@ -663,6 +663,7 @@ function Show-MaintenanceMenu {
 
     Write-Host ""
     Write-Host "Select the updates and maintenance tasks to run now:" -ForegroundColor Cyan
+    Write-Host "BE PATIENT: Some tasks can take hours. If truly stuck, just reboot and run WinDetox again." -ForegroundColor Yellow
     Write-Host "Use " -NoNewline
     Write-Host "Up/Down" -ForegroundColor Yellow -NoNewline
     Write-Host " move, " -NoNewline
@@ -685,8 +686,8 @@ function Show-MaintenanceMenu {
     # Protect against small terminal buffers so SetCursorPosition never overflows
     $totalLines = $count + 2
     try {
-        if ([Console]::BufferHeight -lt ($totalLines + 4)) {
-            [Console]::BufferHeight = $totalLines + 6
+        if ([Console]::BufferHeight -lt ($totalLines + 12)) {
+            [Console]::BufferHeight = $totalLines + 14
         }
     } catch {}
 
@@ -754,7 +755,7 @@ function Show-MaintenanceMenu {
             Write-Host (Format-ConsoleLine -Text "  $Note") -ForegroundColor Yellow -NoNewline
         } else {
             $selectedTasks = @($rows | Where-Object { $_.Kind -eq "Task" -and $_.Checked }).Count
-            Write-Host (Format-ConsoleLine -Text "  Selected tasks: $selectedTasks   (Press Enter to start unattended run)") -ForegroundColor DarkCyan -NoNewline
+            Write-Host (Format-ConsoleLine -Text "  Selected tasks: $selectedTasks   (Press Enter to start semi-unattended run)") -ForegroundColor DarkCyan -NoNewline
         }
     }
 
