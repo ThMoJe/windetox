@@ -3761,7 +3761,7 @@ Invoke-MaintenanceTask -TaskName "WinSxS Component Store Cleanup" -EstTime "1-5 
 
 # TASK 5B: DISK CLEANUP (CLEANMGR.EXE SYSTEM CACHES)
 if ($Plan.DiskCleanup) {
-Invoke-MaintenanceTask -TaskName "Disk Cleanup" -EstTime "2-5 Minutes" -Action {
+Invoke-MaintenanceTask -TaskName "Disk Cleanup" -EstTime "2-10 Minutes (+20 if Windows Update needs cleaning)." -Action {
     $freeBefore = Get-SystemDriveFreeBytes
     $StateFlag = 1337
     $RegistryPath = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches"
