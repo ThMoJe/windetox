@@ -3065,15 +3065,18 @@ if ((-not $SkipBootstrap) -and (-not $SkipPwshHandoff) -and ($PSVersionTable.PSE
 $PsRuntimeLabel = "PowerShell $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition))"
 $PsRuntimeColor = if ($PSVersionTable.PSEdition -eq "Core") { "Green" } else { "Yellow" }
 $VersionBadge   = if ($ScriptVersion -and $ScriptVersion -ne "dev") { " $ScriptVersion" } else { " (dev)" }
-$BannerTitle    = "   WinDetox$VersionBadge - Update & Maintenance Script for Windows 11"
-$BannerBorder   = "=" * ([Math]::Max(58, $BannerTitle.Length + 3))
+$BannerLine1    = "   WinDetox$VersionBadge"
+$BannerLine2    = "   Update & Maintenance Script for Windows 11"
+$BannerLine3    = "   $PsRuntimeLabel"
+$BannerWidth    = [Math]::Max(48, ([Math]::Max($BannerLine1.Length, [Math]::Max($BannerLine2.Length, $BannerLine3.Length)) + 3))
+$BannerBorder   = "=" * $BannerWidth
 try { $host.ui.RawUI.WindowTitle = "WinDetox$VersionBadge ($PsRuntimeLabel)" } catch {}
 
 Clear-Host
 Write-Host $BannerBorder -ForegroundColor Cyan
-Write-Host $BannerTitle -ForegroundColor White
-Write-Host "   OS + Drivers + Defender + Store + Office 365 + WinGet" -ForegroundColor Gray
-Write-Host "   $PsRuntimeLabel" -ForegroundColor $PsRuntimeColor
+Write-Host $BannerLine1 -ForegroundColor White
+Write-Host $BannerLine2 -ForegroundColor Gray
+Write-Host $BannerLine3 -ForegroundColor $PsRuntimeColor
 Write-Host $BannerBorder -ForegroundColor Cyan
 if ([string]::IsNullOrWhiteSpace($LogFilePath)) {
     Write-Log "WinDetox$VersionBadge started." "INFO"
