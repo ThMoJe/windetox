@@ -41,6 +41,9 @@ $requiredFunctions = @(
     "Get-InteractiveDesktopUser",
     "Invoke-WingetDirect",
     "Get-WingetPortableModifiedPackageIds",
+    "New-MaintenanceMenuRows",
+    "Get-VisibleMaintenanceMenuRows",
+    "Get-MaintenanceRowCollapsedSuffix",
     "Get-VolumeCachePlan",
     "Get-SystemDriveFreeBytes",
     "Format-ByteSize",
@@ -54,11 +57,39 @@ $requiredFunctions = @(
     "Enable-UnattendedWakeLock",
     "Disable-UnattendedWakeLock",
     "Test-IsServicingRebootPending",
+    "Resolve-DefenderMpCmdRunPath",
     "Invoke-DefenderSignatureUpdateWithTimeout",
+    "Invoke-DefenderQuickScanWithTimeout",
     "Write-SystemLogHeader",
     "Read-CbsSfcProgressChunk",
     "Get-SfcSpeedAssessment",
-    "Invoke-SfcWithCbsAnalysis"
+    "Invoke-SfcWithCbsAnalysis",
+    "ConvertTo-WslDistroRecord",
+    "Format-WslExecArguments",
+    "Format-WslTerminateArguments",
+    "Get-RegisteredWslDistros",
+    "ConvertFrom-SystemRestoreCreationTime",
+    "Classify-SystemRestoreCreateOutcome",
+    "Initialize-SystemRestoreNativeHelper",
+    "Get-RecentSystemRestorePoint",
+    "Invoke-PreRunSystemRestorePoint",
+    "Get-KernelUptimeAssessment",
+    "Invoke-WindowsTimeSync",
+    "Test-IsEligibleUserProfileEntry",
+    "Get-LocalUserProfileRoots",
+    "Build-MultiProfileTempSweepTargets",
+    "Test-IsAbandonedBitsJob",
+    "Invoke-StalePrintSpoolerCleanup",
+    "Invoke-AbandonedBitsCleanup",
+    "Build-DiskpartCompactScript",
+    "Invoke-BoundedWslCommand",
+    "Evaluate-PhysicalDriveHealth",
+    "Get-PhysicalDriveSmartReport",
+    "Get-PnpErrorCodeDescription",
+    "Classify-PnpDeviceErrors",
+    "Evaluate-WinmgmtVerifyResult",
+    "Invoke-WinmgmtCommandWithTimeout",
+    "Test-WmiRepositoryAndCoreServices"
 )
 foreach ($fnName in $requiredFunctions) {
     $def = $fnDefs | Where-Object { $_.Name -eq $fnName } | Select-Object -First 1
@@ -68,14 +99,63 @@ foreach ($fnName in $requiredFunctions) {
     }
 }
 
-# 3. Verify 4-group Show-MaintenanceMenu defaults
-$menuFn = ($fnDefs | Where-Object { $_.Name -eq "Show-MaintenanceMenu" } | Select-Object -First 1).Extent.Text
-foreach ($checkedKey in @("Updates", "WindowsUpdate", "WuDrivers", "DefenderUpdates", "StoreUpdates", "OfficeUpdates", "WingetUpdates", "DiskStorage", "DiskCleanup", "TempCacheSweep", "SsdRetrim", "SystemHealth", "NtfsScan", "DismCheck", "SfcScan")) {
-    Assert-True ($menuFn -match "Key\s*=\s*`"$checkedKey`"[^\r\n]*Checked\s*=\s*\`$true;\s*Default\s*=\s*\`$true") "Menu row '$checkedKey' is Checked=`$true & Default=`$true"
+# 3. Verify 4-group collapsible Show-MaintenanceMenu defaults (22 visible rows at startup, 31 total), viewport cursor-anchoring, and Summary TaskName lengths
+$menuFn     = ($fnDefs | Where-Object { $_.Name -eq "Show-MaintenanceMenu" } | Select-Object -First 1).Extent.Text
+$menuRowsFn = ($fnDefs | Where-Object { $_.Name -eq "New-MaintenanceMenuRows" } | Select-Object -First 1).Extent.Text
+$expectedCheckedKeys = @(
+    "Updates", "SystemRestorePoint", "TimeSyncUptime", "WindowsUpdate", "WuDrivers",
+    "DefenderUpdates", "StoreUpdates", "OfficeUpdates", "WingetUpdates", "WingetMachine", "WingetUser",
+    "DiskStorage", "DiskCleanup", "CleanRecycleBin", "CleanPreviousWindows",
+    "TempCacheSweep", "SpoolerBitsCleanup", "SsdRetrim",
+    "SystemHealth", "DriveSmartCheck", "DeviceManagerCheck", "WmiServicesCheck",
+    "DefenderQuickScan", "NtfsScan", "DismCheck", "SfcScan"
+)
+foreach ($checkedKey in $expectedCheckedKeys) {
+    Assert-True ($menuRowsFn -match "Key\s*=\s*`"$checkedKey`"[^\r\n]*Checked\s*=\s*\`$true;\s*Default\s*=\s*\`$true") "Menu row '$checkedKey' is Checked=`$true & Default=`$true"
 }
-foreach ($uncheckedKey in @("Advanced", "WslUpdate", "WinSxsCleanup")) {
-    Assert-True ($menuFn -match "Key\s*=\s*`"$uncheckedKey`"[^\r\n]*Checked\s*=\s*\`$false;\s*Default\s*=\s*\`$false") "Menu row '$uncheckedKey' is Checked=`$false & Default=`$false"
+foreach ($uncheckedKey in @("Advanced", "WslUpdate", "WslDistroPackages", "WslVhdxCompact", "WinSxsCleanup")) {
+    Assert-True ($menuRowsFn -match "Key\s*=\s*`"$uncheckedKey`"[^\r\n]*Checked\s*=\s*\`$false;\s*Default\s*=\s*\`$false") "Menu row '$uncheckedKey' is Checked=`$false & Default=`$false"
 }
+
+$liveRows = @(New-MaintenanceMenuRows)
+$liveByKey = @{}
+foreach ($lr in $liveRows) { $liveByKey[$lr.Key] = $lr }
+$initVisible = @(Get-VisibleMaintenanceMenuRows -Rows $liveRows)
+Assert-True ($liveRows.Count -eq 31 -and $initVisible.Count -eq 22) "Collapsible menu hides 5 sub-toggles and 4 Advanced tasks by default (22 visible rows out of 31)"
+Assert-True ($liveByKey["Updates"].Expanded -and $liveByKey["DiskStorage"].Expanded -and $liveByKey["SystemHealth"].Expanded -and (-not $liveByKey["Advanced"].Expanded) -and (-not $liveByKey["WindowsUpdate"].Expanded) -and (-not $liveByKey["WingetUpdates"].Expanded) -and (-not $liveByKey["DiskCleanup"].Expanded)) "Default expanded state: 3 active groups expanded; sub-option tasks and GROUP: Advanced collapsed"
+Assert-True (
+    ((Get-MaintenanceRowCollapsedSuffix -Row $liveByKey["WindowsUpdate"] -AllRows $liveRows -ByKey $liveByKey) -eq " [+Drivers]") -and
+    ((Get-MaintenanceRowCollapsedSuffix -Row $liveByKey["WingetUpdates"] -AllRows $liveRows -ByKey $liveByKey) -eq " [Machine, User]") -and
+    ((Get-MaintenanceRowCollapsedSuffix -Row $liveByKey["DiskCleanup"]   -AllRows $liveRows -ByKey $liveByKey) -eq " [+Recycle Bin, +Windows.old]") -and
+    ((Get-MaintenanceRowCollapsedSuffix -Row $liveByKey["Advanced"]      -AllRows $liveRows -ByKey $liveByKey) -eq " (0/4 selected)")
+) "Get-MaintenanceRowCollapsedSuffix renders inline active sub-option summaries when collapsed"
+$liveByKey["Advanced"].Expanded = $true
+$liveByKey["WindowsUpdate"].Expanded = $true
+$liveByKey["WingetUpdates"].Expanded = $true
+$liveByKey["DiskCleanup"].Expanded = $true
+$allExpandedVisible = @(Get-VisibleMaintenanceMenuRows -Rows $liveRows)
+Assert-True ($allExpandedVisible.Count -eq 31) "Expanding all collapsible groups and parent tasks reveals all 31 rows"
+Assert-True ($menuFn -match 'LeftArrow' -and $menuFn -match 'RightArrow' -and $menuFn -match '\$anchorOffset' -and $menuFn -match 'SetCursorPosition\(0,\s*\$anchorRow\)') "Show-MaintenanceMenu wires Left/Right fold navigation, ghost-line clearing, and viewport cursor-anchoring"
+
+$taskCallAsts = @($ast.FindAll({
+    param($n)
+    ($n -is [System.Management.Automation.Language.CommandAst]) -and ($n.GetCommandName() -eq "Invoke-MaintenanceTask")
+}, $true))
+Assert-True ($taskCallAsts.Count -ge 23) "Found all Invoke-MaintenanceTask call sites in AST (count: $($taskCallAsts.Count))"
+$overlongTaskNames = @()
+foreach ($cmdAst in $taskCallAsts) {
+    $elems = $cmdAst.CommandElements
+    for ($idx = 0; $idx -lt ($elems.Count - 1); $idx++) {
+        if ($elems[$idx].Extent.Text -eq "-TaskName") {
+            $valText = $elems[$idx + 1].Extent.Text.Trim('"', "'")
+            $simText = ($valText -replace '\$\{?dl\}?:', 'C:')
+            if ($simText -notmatch '^\$' -and $simText.Length -gt 32) {
+                $overlongTaskNames += "$simText ($($simText.Length))"
+            }
+        }
+    }
+}
+Assert-True ($overlongTaskNames.Count -eq 0) "Every Invoke-MaintenanceTask -TaskName is <= 32 chars for 34-char Summary column alignment"
 
 # 4. Verify Write-Log indentation preservation, newline flattening, and clean header
 $LogFile = Join-Path $env:TEMP ("windetox_verify_log_" + [guid]::NewGuid().ToString("N") + ".txt")
@@ -289,11 +369,216 @@ try {
     Disable-UnattendedWakeLock
 }
 
+# 8d. Verify new 9-feature helper logic (#1, #2, #3, #4, #5, #6, #9, #11, #12)
+
+# Feature #1: Physical Drive SMART, SSD Wear & Temperature Evaluation
+$drvHealthy = Evaluate-PhysicalDriveHealth -FriendlyName "Samsung NVMe" -BusType "NVMe" -MediaType "SSD" -HealthStatus "Healthy" -OperationalStatus "OK" -PredictFailure $false -Wear 14 -Temperature 42 -ReadErrorsUncorrected 0 -WriteErrorsUncorrected 0 -IsVirtual $false
+Assert-True (-not $drvHealthy.IsWarning -and $drvHealthy.Summary -match 'Temp=42C, Wear=14%') "Evaluate-PhysicalDriveHealth passes healthy NVMe SSD"
+
+$drvCimNumeric = Evaluate-PhysicalDriveHealth -FriendlyName "CIM Fallback SSD" -BusType "NVMe" -MediaType "SSD" -HealthStatus "0" -OperationalStatus "2" -Wear 255 -Temperature 255 -IsVirtual $false
+Assert-True (-not $drvCimNumeric.IsWarning -and $drvCimNumeric.HealthStatus -eq "Healthy") "Evaluate-PhysicalDriveHealth normalizes raw CIM numeric codes and ignores 0xFF (255) unpopulated registers"
+
+$drvWorn = Evaluate-PhysicalDriveHealth -FriendlyName "Aged SSD" -BusType "SATA" -MediaType "SSD" -HealthStatus "Healthy" -OperationalStatus "OK" -Wear 93 -Temperature 39 -IsVirtual $false
+Assert-True ($drvWorn.IsWarning -and ($drvWorn.Issues -join ";") -match 'Wear=93%') "Evaluate-PhysicalDriveHealth warns when SSD wear >= 90%"
+
+$drvHot = Evaluate-PhysicalDriveHealth -FriendlyName "Hot NVMe" -BusType "NVMe" -MediaType "SSD" -HealthStatus "Healthy" -OperationalStatus "OK" -Wear 10 -Temperature 77 -IsVirtual $false
+Assert-True ($drvHot.IsWarning -and ($drvHot.Issues -join ";") -match 'Temperature=77C') "Evaluate-PhysicalDriveHealth warns when drive temperature >= 75C"
+
+$drvUnc = Evaluate-PhysicalDriveHealth -FriendlyName "MediaErr HDD" -BusType "SATA" -MediaType "HDD" -HealthStatus "Healthy" -OperationalStatus "OK" -ReadErrorsUncorrected 2 -WriteErrorsUncorrected 0 -IsVirtual $false
+Assert-True ($drvUnc.IsWarning -and ($drvUnc.Issues -join ";") -match 'UncorrectedErrors=2') "Evaluate-PhysicalDriveHealth warns on non-zero uncorrected media errors"
+
+$drvPred = Evaluate-PhysicalDriveHealth -FriendlyName "Failing SSD" -BusType "NVMe" -MediaType "SSD" -HealthStatus "Healthy" -OperationalStatus "OK" -PredictFailure $true -IsVirtual $false
+Assert-True ($drvPred.IsWarning -and ($drvPred.Issues -join ";") -match 'PredictFailure=True') "Evaluate-PhysicalDriveHealth warns on WMI SMART PredictFailure"
+
+$drvVirt = Evaluate-PhysicalDriveHealth -FriendlyName "Msft Virtual Disk" -BusType "File Backed Virtual" -MediaType "SSD" -HealthStatus "Healthy" -OperationalStatus "OK" -PredictFailure $true -Wear $null -Temperature $null -IsVirtual $true
+Assert-True (-not $drvVirt.IsWarning -and $drvVirt.IsVirtual) "Evaluate-PhysicalDriveHealth exempts virtual VHDX disks from missing/controller SMART false positives"
+
+# Feature #2: Multi-Profile SID Discovery (Local/AD + Entra S-1-12-1-*) & Path Deduplication
+$profTestRoot = Join-Path $env:TEMP ("windetox_proftest_" + [guid]::NewGuid().ToString("N"))
+$profAlice    = Join-Path $profTestRoot "Alice"
+$profEntra    = Join-Path $profTestRoot "EntraBob"
+$profJunc     = Join-Path $profTestRoot "JunctionUser"
+New-Item -ItemType Directory -Path $profAlice -Force | Out-Null
+New-Item -ItemType Directory -Path $profEntra -Force | Out-Null
+cmd.exe /c "mklink /J `"$profJunc`" `"$profAlice`"" | Out-Null
+try {
+    $elLocal   = Test-IsEligibleUserProfileEntry -Sid "S-1-5-21-100-200-300-1001" -RawProfilePath $profAlice -Special 0
+    $elEntra   = Test-IsEligibleUserProfileEntry -Sid "S-1-12-1-111111-222222-333333-444444" -RawProfilePath $profEntra -Special 0
+    $elSys     = Test-IsEligibleUserProfileEntry -Sid "S-1-5-18" -RawProfilePath $profAlice -Special 0
+    $elSpec    = Test-IsEligibleUserProfileEntry -Sid "S-1-5-21-100-200-300-1001" -RawProfilePath $profAlice -Special 1
+    $elWinDir  = Test-IsEligibleUserProfileEntry -Sid "S-1-5-21-100-200-300-1002" -RawProfilePath (Join-Path $env:SystemRoot "ServiceProfiles\LocalService") -Special 0
+    $elReparse = Test-IsEligibleUserProfileEntry -Sid "S-1-5-21-100-200-300-1003" -RawProfilePath $profJunc -Special 0
+    Assert-True (
+        $elLocal.Eligible -and $elEntra.Eligible -and
+        (-not $elSys.Eligible) -and (-not $elSpec.Eligible) -and
+        (-not $elWinDir.Eligible) -and (-not $elReparse.Eligible)
+    ) "Test-IsEligibleUserProfileEntry accepts S-1-5-21-* and Entra S-1-12-1-* while rejecting system/special/Windows/reparse profiles"
+
+    $mockProfs = @(
+        [PSCustomObject]@{ ProfilePath = $profAlice; ProfileName = "Alice";    IsActiveUser = $true  },
+        [PSCustomObject]@{ ProfilePath = $profAlice.ToUpperInvariant(); ProfileName = "ALICE"; IsActiveUser = $true },
+        [PSCustomObject]@{ ProfilePath = $profEntra; ProfileName = "EntraBob"; IsActiveUser = $false }
+    )
+    $builtTargets = @(Build-MultiProfileTempSweepTargets `
+        -Profiles $mockProfs `
+        -CurrentEnvTemp (Join-Path $profAlice "AppData\Local\Temp") `
+        -CurrentLocalAppData (Join-Path $profAlice "AppData\Local") `
+        -SystemRootPath "C:\Windows" `
+        -ProgramDataPath "C:\ProgramData" `
+        -Cutoff24h $cutoff)
+    $aliceWg = $builtTargets | Where-Object { $_.Path -ieq (Join-Path $profAlice "AppData\Local\Temp\WinGet") }
+    $bobWg   = $builtTargets | Where-Object { $_.Path -ieq (Join-Path $profEntra "AppData\Local\Temp\WinGet") }
+    $aliceTmpMatches = @($builtTargets | Where-Object { $_.Path -ieq (Join-Path $profAlice "AppData\Local\Temp") })
+    Assert-True (
+        ($aliceTmpMatches.Count -eq 1) -and
+        ($null -ne $aliceWg -and $null -eq $aliceWg.OlderThan) -and
+        ($null -ne $bobWg -and $null -ne $bobWg.OlderThan)
+    ) "Build-MultiProfileTempSweepTargets deduplicates paths case-insensitively and applies 24h WinGet cutoff to secondary profiles"
+} finally {
+    cmd.exe /c "rmdir `"$profJunc`"" 2>$null | Out-Null
+    Remove-Item -LiteralPath $profTestRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# Feature #3: Fast-Startup Kernel Uptime Assessment (14-day threshold, PS 5.1 & PS 7 compatible)
+$refNow = Get-Date
+$upClean = Get-KernelUptimeAssessment -LastBootUpTime $refNow.AddDays(-4.5) -ReferenceTime $refNow -ThresholdDays 14 -LastBootType 1
+$upStale = Get-KernelUptimeAssessment -LastBootUpTime $refNow.AddDays(-16.2) -ReferenceTime $refNow -ThresholdDays 14 -LastBootType 1
+$upNull  = Get-KernelUptimeAssessment -LastBootUpTime $null -ReferenceTime $refNow -ThresholdDays 14
+Assert-True (
+    $upClean.Available -and (-not $upClean.ExceedsThreshold) -and ($upClean.RebootReason -eq "") -and $upClean.IsFastStartupBoot -and
+    $upStale.ExceedsThreshold -and ($upStale.WholeDays -eq 16) -and ($upStale.RebootReason -match '16 days') -and
+    (-not $upNull.Available) -and (-not $upNull.ExceedsThreshold)
+) "Get-KernelUptimeAssessment enforces 14-day Fast Startup kernel uptime threshold cleanly"
+
+# Feature #4: SystemRestore CreationTime DMTF & DateTime parser + Windows 11 VSS/swprv service check
+$dmtfParsed = ConvertFrom-SystemRestoreCreationTime -RawCreationTime "20261214120000.000000-000"
+$dtDirect   = ConvertFrom-SystemRestoreCreationTime -RawCreationTime ([datetime]"2026-12-14T12:00:00")
+Assert-True (($dmtfParsed -is [datetime]) -and ($dmtfParsed.Year -eq 2026) -and ($dtDirect -is [datetime])) "ConvertFrom-SystemRestoreCreationTime parses both WMI DMTF strings and DateTime objects"
+$srFnText = ($fnDefs | Where-Object { $_.Name -eq "Invoke-PreRunSystemRestorePoint" } | Select-Object -First 1).Extent.Text
+Assert-True (
+    ($srFnText -notmatch 'srservice') -and
+    ($srFnText -match '"VSS"') -and ($srFnText -match '"swprv"') -and
+    ($null -ne (Get-Service -Name "VSS" -ErrorAction SilentlyContinue)) -and
+    ($null -ne (Get-Service -Name "swprv" -ErrorAction SilentlyContinue))
+) "Invoke-PreRunSystemRestorePoint checks real Windows 11 shadow copy services (VSS, swprv) and not legacy XP srservice"
+$srOk     = Classify-SystemRestoreCreateOutcome -ReturnValue 0 -Description "WinDetox Pre-Maintenance"
+$srSkipRv = Classify-SystemRestoreCreateOutcome -ReturnValue 1058
+$srSkipEx = Classify-SystemRestoreCreateOutcome -ExceptionMessage "The service cannot be started, either because it is disabled or because it has no enabled devices associated with it. " -HResult -2146233088
+$srSkipHr = Classify-SystemRestoreCreateOutcome -ExceptionMessage "Localized error" -CimErrorCode ([uint32]2147943458)
+$srWarnEx = Classify-SystemRestoreCreateOutcome -ExceptionMessage "VSS writer timed out" -HResult -2147212542
+Assert-True (
+    ($srOk.Status -eq "Success") -and
+    ($srSkipRv.Status -eq "Skipped") -and
+    ($srSkipEx.Status -eq "Skipped") -and
+    ($srSkipHr.Status -eq "Skipped") -and
+    ($srWarnEx.Status -eq "Warning")
+) "Classify-SystemRestoreCreateOutcome classifies disabled System Protection (1058 / 0x80070422 / no enabled devices) as Skipped instead of Warning"
+Initialize-SystemRestoreNativeHelper
+Assert-True ($null -ne ("WinDetoxSystemRestoreNative" -as [type])) "Initialize-SystemRestoreNativeHelper compiles in-process srclient.dll!SRSetRestorePointW P/Invoke cleanly"
+Assert-True ($srFnText -match 'WinDetoxSystemRestoreNative' -and $srFnText -match 'Get-RecentSystemRestorePoint') "Invoke-PreRunSystemRestorePoint uses in-process srclient.dll!SRSetRestorePointW and Event ID 8194 throttle lookup"
+
+# Feature #6: Device Manager PnP Error Code Classifier
+$mockPnp = @(
+    [PSCustomObject]@{ Name = "Healthy GPU";       PNPClass = "Display"; ConfigManagerErrorCode = 0;  DeviceID = "PCI\GPU" },
+    [PSCustomObject]@{ Name = "Unplugged USB Hub"; PNPClass = "USB";     ConfigManagerErrorCode = 45; DeviceID = "USB\HUB" },
+    [PSCustomObject]@{ Name = "Disabled Webcam";   PNPClass = "Camera";  ConfigManagerErrorCode = 22; DeviceID = "USB\CAM" }
+)
+$pnpNoWarn = Classify-PnpDeviceErrors -Devices $mockPnp
+Assert-True ((-not $pnpNoWarn.HasWarnings) -and (-not $pnpNoWarn.NeedsReboot) -and ($pnpNoWarn.IgnoredPhantomCount -eq 1) -and ($pnpNoWarn.DisabledDevices.Count -eq 1)) "Classify-PnpDeviceErrors ignores Code 45 phantom devices and treats Code 22 user-disabled devices as info-only"
+
+$mockPnpFaults = $mockPnp + @(
+    [PSCustomObject]@{ Name = "Pending Firmware";  PNPClass = "Firmware"; ConfigManagerErrorCode = 14; DeviceID = "UEFI\FW" },
+    [PSCustomObject]@{ Name = "Unknown PCI Dev";   PNPClass = "System";   ConfigManagerErrorCode = 28; DeviceID = "PCI\UNK" },
+    [PSCustomObject]@{ Name = "Faulty Audio";      PNPClass = "Media";    ConfigManagerErrorCode = 43; DeviceID = "HDA\AUD" }
+)
+$pnpWarn = Classify-PnpDeviceErrors -Devices $mockPnpFaults
+Assert-True ($pnpWarn.HasWarnings -and $pnpWarn.NeedsReboot -and ($pnpWarn.RebootDevices.Count -eq 1) -and ($pnpWarn.FaultDevices.Count -eq 2) -and ($pnpWarn.FaultDevices[0].Description -match 'not installed')) "Classify-PnpDeviceErrors flags Code 14 for reboot and maps Code 28/43 hardware/driver faults"
+
+# Feature #9: WMI Repository Verification Evaluator
+$wmiOk      = Evaluate-WinmgmtVerifyResult -TimedOut $false -ExitCode 0 -OutputText "WMI repository is consistent"
+$wmiBadExit = Evaluate-WinmgmtVerifyResult -TimedOut $false -ExitCode 1 -OutputText "Repository check failed"
+$wmiBadDe   = Evaluate-WinmgmtVerifyResult -TimedOut $false -ExitCode 0 -OutputText "Das WMI-Repository ist inkonsistent"
+$wmiBadNs   = Evaluate-WinmgmtVerifyResult -TimedOut $false -ExitCode 0 -OutputText "WMI repository is consistent" -NamespaceProbeErrors @("root/cimv2:Win32_OperatingSystem failed (0x8004100E)")
+$wmiTimeout = Evaluate-WinmgmtVerifyResult -TimedOut $true  -ExitCode -1 -OutputText ""
+Assert-True (
+    ($wmiOk.IsConsistent -and (-not $wmiOk.NeedsSalvage) -and (-not $wmiOk.HasWarning)) -and
+    ((-not $wmiBadExit.IsConsistent) -and $wmiBadExit.NeedsSalvage) -and
+    ((-not $wmiBadDe.IsConsistent) -and $wmiBadDe.NeedsSalvage) -and
+    ((-not $wmiBadNs.IsConsistent) -and $wmiBadNs.NeedsSalvage) -and
+    ($wmiTimeout.IsConsistent -and (-not $wmiTimeout.NeedsSalvage) -and $wmiTimeout.HasWarning)
+) "Evaluate-WinmgmtVerifyResult combines functional namespace probes, exit codes, and localized output cleanly"
+
+# Feature #11: Abandoned BITS Job Filter & Safe Print Spooler Sweep
+Assert-True (Test-IsAbandonedBitsJob -JobState "Error" -Timestamp $refNow.AddHours(-30) -ReferenceTime $refNow) "Test-IsAbandonedBitsJob flags >24h Error job"
+Assert-True (Test-IsAbandonedBitsJob -JobState "TransientError" -Timestamp $refNow.AddHours(-26) -ReferenceTime $refNow) "Test-IsAbandonedBitsJob flags >24h TransientError job"
+Assert-True (-not (Test-IsAbandonedBitsJob -JobState "TransientError" -Timestamp $refNow.AddHours(-3) -ReferenceTime $refNow)) "Test-IsAbandonedBitsJob preserves <24h TransientError job"
+Assert-True (-not (Test-IsAbandonedBitsJob -JobState "Transferring" -Timestamp $refNow.AddHours(-96) -ReferenceTime $refNow)) "Test-IsAbandonedBitsJob never touches active Transferring job"
+Assert-True (-not (Test-IsAbandonedBitsJob -JobState "Suspended" -Timestamp $refNow.AddHours(-48) -ReferenceTime $refNow)) "Test-IsAbandonedBitsJob preserves <7d Suspended job"
+Assert-True (Test-IsAbandonedBitsJob -JobState "Suspended" -Timestamp $refNow.AddDays(-8) -ReferenceTime $refNow) "Test-IsAbandonedBitsJob flags >7d Suspended job"
+
+$mockSpoolDir = Join-Path $env:TEMP ("windetox_spooltest_" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $mockSpoolDir -Force | Out-Null
+$oldSpl    = Join-Path $mockSpoolDir "00001.SPL"
+$recentShd = Join-Path $mockSpoolDir "00002.SHD"
+$otherFile = Join-Path $mockSpoolDir "keep.dat"
+[System.IO.File]::WriteAllBytes($oldSpl,    (New-Object byte[] 2048))
+[System.IO.File]::WriteAllBytes($recentShd, (New-Object byte[] 512))
+[System.IO.File]::WriteAllBytes($otherFile, (New-Object byte[] 256))
+(Get-Item -LiteralPath $oldSpl).LastWriteTime    = $refNow.AddHours(-48)
+(Get-Item -LiteralPath $recentShd).LastWriteTime = $refNow.AddMinutes(-15)
+(Get-Item -LiteralPath $otherFile).LastWriteTime = $refNow.AddHours(-72)
+try {
+    $spRes = Invoke-StalePrintSpoolerCleanup -SpoolFolder $mockSpoolDir -OlderThan $refNow.AddHours(-24)
+    Assert-True (
+        ($spRes.DeletedFiles -eq 1) -and
+        (-not (Test-Path -LiteralPath $oldSpl)) -and
+        (Test-Path -LiteralPath $recentShd) -and
+        (Test-Path -LiteralPath $otherFile) -and
+        (-not $spRes.SpoolerCycled) -and
+        ($spRes.ActiveRecentFiles -eq 1)
+    ) "Invoke-StalePrintSpoolerCleanup deletes >24h .SPL file while preserving recent print job and keeping Spooler running"
+} finally {
+    Remove-Item -LiteralPath $mockSpoolDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+# Feature #12: WSL2 Lxss Extended-Path Normalizer, Appliance Tagging, & diskpart Script Builder
+$wslDocker = ConvertTo-WslDistroRecord -DistroGuid "{1}" -DistroName "docker-desktop" -RawBasePath "\\?\C:\Users\ThMJ\AppData\Local\Docker\wsl\main" -Version 2
+$wslUbuntu = ConvertTo-WslDistroRecord -DistroGuid "{2}" -DistroName "Ubuntu-24.04" -RawBasePath "C:\Users\ThMJ\AppData\Local\wsl\{2}" -Flags 8 -Version 1
+Assert-True (
+    ($wslDocker.BasePath -eq "C:\Users\ThMJ\AppData\Local\Docker\wsl\main") -and
+    ($wslDocker.VhdxPath -eq "C:\Users\ThMJ\AppData\Local\Docker\wsl\main\ext4.vhdx") -and
+    $wslDocker.IsAppliance -and $wslDocker.IsWsl2 -and
+    (-not $wslUbuntu.IsAppliance) -and $wslUbuntu.IsWsl2
+) "ConvertTo-WslDistroRecord strips \\?\ prefix, resolves ext4.vhdx, and tags container-appliance distros"
+
+$wslArgsGuid = Format-WslExecArguments -DistroGuid "{3a1cd560-5abd-48da-9189-7c39fffeca2e}" -DistroName "Ubuntu-24.04" -PosixCommand "echo ok"
+$wslArgsName = Format-WslExecArguments -DistroGuid "" -DistroName "Ubuntu-24.04" -PosixCommand "echo ok"
+$wslTermArg  = Format-WslTerminateArguments -DistroName "Ubuntu-24.04"
+Assert-True (
+    ($wslArgsGuid -eq '--distribution-id {3a1cd560-5abd-48da-9189-7c39fffeca2e} -u root -e sh -c "echo ok"') -and
+    ($wslArgsName -eq '-d Ubuntu-24.04 -u root -e sh -c "echo ok"') -and
+    ($wslTermArg  -eq '--terminate Ubuntu-24.04')
+) "Format-WslExecArguments & Format-WslTerminateArguments avoid quoted -d/--terminate bug in WSL 3.x"
+
+$dpCompact = Build-DiskpartCompactScript -VhdxPath "\\?\C:\WSL\Ubuntu\ext4.vhdx"
+$dpDetach  = Build-DiskpartCompactScript -VhdxPath "C:\WSL\Ubuntu\ext4.vhdx" -DetachOnly
+Assert-True (
+    ($dpCompact -match 'select vdisk file="C:\\WSL\\Ubuntu\\ext4\.vhdx"') -and
+    ($dpCompact -match 'attach vdisk readonly') -and
+    ($dpCompact -match 'compact vdisk') -and
+    ($dpCompact -match 'detach vdisk') -and
+    ($dpDetach -notmatch 'compact vdisk') -and ($dpDetach -match 'detach vdisk')
+) "Build-DiskpartCompactScript strips \\?\ and emits readonly attach/compact/detach commands"
+
 # 9. Verify script wiring, get.ps1 launcher, README.md / LICENSE / workflow invariants, zero legacy brand strings, and zero em-dashes
 $getPath   = Join-Path $repoRoot "get.ps1"
 $rawScript = [System.IO.File]::ReadAllText($scriptPath)
 Assert-True ($rawScript -notmatch "[^\x09\x0A\x0D\x20-\x7E]") "windetox.ps1 is 100% pure ASCII"
 Assert-True ($rawScript -notmatch 'NativeVHDX|Test-IsNativeVhdxBoot|Test-IsFeatureUpgradeUpdate') "Zero NativeVHDX boot references in windetox.ps1"
+Assert-True ($rawScript -notmatch 'TickCount64|Checkpoint-Computer|Optimize-VHD') "Zero PS7-only or Hyper-V Pro-only cmdlets (TickCount64, Checkpoint-Computer, Optimize-VHD) in windetox.ps1"
+Assert-True ($rawScript -match 'Invoke-WinmgmtCommandWithTimeout\s+-Arguments\s+"\/salvagerepository"\s+-TimeoutSeconds\s+300' -and $rawScript -notmatch 'Arguments\s+"\/resetrepository"') "Phase 4B wires bounded 5m winmgmt /salvagerepository and never runs destructive /resetrepository"
+Assert-True ($rawScript -match 'Invoke-DefenderQuickScanWithTimeout\s+-TimeoutSeconds\s+900' -and $rawScript -match 'Resolve-DefenderMpCmdRunPath') "Task 6D wires 15m bounded Defender Quick Scan and shared Resolve-DefenderMpCmdRunPath"
+Assert-True ($rawScript -match 'Docker Desktop' -and $rawScript -match 'com\.docker\.backend' -and $rawScript -match 'FileShare\]::None') "WSL2 VHDX compaction guards active Docker Desktop sessions and verifies exclusive FileShare.None handle"
 Assert-True ($rawScript -match 'Invoke-DefenderSignatureUpdateWithTimeout -TimeoutSeconds 90' -and $rawScript -match 'KB2267602') "Task 1B wires 90s Defender timeout and KB2267602 fast-skip"
 Assert-True ($rawScript -match '\[ConsoleKey\]::S' -and $rawScript -match 'press \[N\] \(uncheck all\)') "SFC non-blocking [S] skip and [N] fast re-run tip wired cleanly"
 Assert-True ($rawScript -match 'Deferred SFC /scannow because DISM reported component store state') "Task 6C auto-defers SFC when DISM reported Repairable/NonRepairable"
@@ -306,6 +591,7 @@ $simTokens = $null
 $simErrors = $null
 $null = [System.Management.Automation.Language.Parser]::ParseInput($simStamped, [ref]$simTokens, [ref]$simErrors)
 Assert-True (($simErrors.Count -eq 0) -and ($simStamped -match '(?m)^\$ScriptVersion\s*=\s*"v2026\.12\.14"\r?$')) "Simulated CalVer version stamp produces valid PowerShell AST with stamped version"
+Assert-True ($rawScript -match 'Write-Host "WinDetox\$VersionBadge" -ForegroundColor Cyan -NoNewline' -and $rawScript -match ' - Update & Maintenance Script for Windows 11' -and $rawScript -notmatch '\$BannerBorder') "Startup header renders on a single compact line (keeping PowerShell runtime in window title only)"
 
 # 9b. Verify Items A-H wiring invariants in windetox.ps1
 $rawTitleMatches = [regex]::Matches($rawScript, 'RawUI\.WindowTitle\s*=')

@@ -119,21 +119,55 @@ WinDetox asks all questions up front in an interactive terminal checklist (TUI),
 | Key | Action |
 | :--- | :--- |
 | `Up` / `Down` | Move highlight |
-| `Space` | Toggle the highlighted item or group |
+| `Right` / `Left` (`+` / `-`) | Expand or collapse sub-options and groups |
+| `Space` | Toggle the highlighted item or group (works while collapsed or expanded) |
 | `A` | Select **All** tasks across all four groups |
-| `D` | Restore **Default** selection (Updates, Disk & Storage, System Health) |
+| `D` | Restore **Default** selection and fold layout |
 | `U` | Select **Updates** group only |
 | `N` | Select **None** (uncheck all) |
 | `Enter` | Start semi-unattended run immediately |
 | `Esc` | Cancel and exit without making changes |
 
-### Default Checklist Layout (`[x]` = on by default, `[ ]` = off by default)
+### Default Checklist Layout (`[x]` = on by default, `[ ]` = off by default, `+`/`-` = collapsed/expanded)
 
 ![WinDetox Interactive TUI Checklist](assets/tui-menu.png)
+
+Sub-options and `GROUP: Advanced` start collapsed (`+`) so the entire 22-row startup menu fits cleanly inside a standard 30-row terminal window while showing active sub-options inline (press `Right` to expand any `+` row):
+
+```text
+- [x] GROUP: Updates
+      [x] Pre-Run System Restore Point (24h throttle; skips if protection off)
+      [x] Windows Time Sync & Uptime Check (w32tm resync + Fast Startup check)
+    + [x] Windows Update (& Other Microsoft Products) [+Drivers]
+      [x] Microsoft Defender Definitions
+      [x] Microsoft Store Updates
+      [x] Office 365 Updates
+    + [x] 3rd Party App Updates (Winget) [Machine, User]
+- [x] GROUP: Disk & Storage
+    + [x] Disk Cleanup (cleanmgr.exe - Windows system caches) [+Recycle Bin, +Windows.old]
+      [x] Temp, WinGet & Cache Cleanup (all profiles 24h temp + WU/DO cache)
+      [x] Stale Print Spooler & BITS Queue Cleanup (>24h stuck jobs)
+      [x] SSD Re-TRIM Optimization (internal SSDs & thin VHDXs)
+- [x] GROUP: System Health
+      [x] Physical Drive SMART, Wear & Temp Check (internal SSDs/HDDs)
+      [x] Device Manager Hardware & Driver Error Check (PnP fault codes)
+      [x] WMI Repository & Core Services Check (post-run WMI salvage)
+      [x] Microsoft Defender Quick Malware Scan (active memory & startup)
+      [x] Online NTFS Filesystem Scan (internal NTFS drives)
+      [x] DISM Image Check (ScanHealth - repair offered after run)
+      [x] System File Checker (SFC /scannow)
++ [ ] GROUP: Advanced (0/4 selected)
+```
 
 ---
 
 ## 5. What Each Task Does (And Why)
+
+* **Pre-Run System Restore Point:**
+  Creates a Windows System Restore Point (`WinDetox Pre-Maintenance`) via the native Win32 `srclient.dll` (`SRSetRestorePointW`) API before updates or drivers are installed. Automatically skips in zero seconds if System Protection is turned off on the system drive (never enabling VSS behind your back) or if system drive free space is under 4 GB, and enforces a 24-hour throttle so repeat maintenance passes after a reboot do not waste shadow copy storage.
+
+* **Windows Time Sync & Uptime Check:**
+  Synchronizes the system clock via `w32tm.exe` (domain-hierarchy-aware on Active Directory PCs and `/resync /rediscover` on standalone or Entra-joined PCs) so TLS certificate checks for Windows Update, Store, and WinGet do not fail on laptops with drifted clocks. Also checks real kernel uptime via `Win32_OperatingSystem.LastBootUpTime`: because Windows 11 Shutdown uses Fast Startup hibernation by default, a PC can go weeks without a true kernel reload. If real kernel uptime is 14 days or more, WinDetox recommends a full Restart after the summary report.
 
 * **Windows Update (& Other Microsoft Products):**
   Uses the native Windows Update Agent COM API. Automatically enables the built-in Microsoft Update catalog (*"Receive updates for other Microsoft products"*) so runtimes such as .NET and Visual C++ Redistributables receive security patches alongside the OS. When the **Drivers & BIOS/UEFI Firmware** sub-toggle is checked, recommended automatic hardware drivers and firmware are included while experimental "Optional" drivers (`BrowseOnly`) are skipped. Respects paused updates and Group Policy driver blocks.
@@ -156,14 +190,29 @@ WinDetox asks all questions up front in an interactive terminal checklist (TUI),
 * **Disk Cleanup (`cleanmgr.exe`):**
   Runs Windows Disk Cleanup across standard system cache categories, with explicit sub-toggles for **Recycle Bin** and **Previous Windows Installations (`Windows.old`)**. Forces the deprecated `DownloadsFolder` registry flag to `0` so your Downloads folder is never touched, and logs system drive space freed.
 
-* **Temp, WinGet & Cache Cleanup:**
-  Legacy `cleanmgr.exe` often leaves gigabytes of old nested folders behind in `%TEMP%`, `%LOCALAPPDATA%\Temp\WinGet`, and Windows Update staging folders. WinDetox performs a safe native sweep:
-  * Deletes unlocked files and empty folders older than 24 hours in User `TEMP`, `C:\Windows\Temp`, `CrashDumps`, and Windows Error Reporting (`WER`), protecting active session files from currently running programs.
-  * Immediately purges finished WinGet installer downloads, the Windows Delivery Optimization cache (`Delete-DeliveryOptimizationCache`), and completed Windows Update download staging files (`C:\Windows\SoftwareDistribution\Download`, automatically skipped whenever a Windows Update reboot is pending).
+* **Temp, WinGet & Cache Cleanup (All Local User Profiles):**
+  Legacy `cleanmgr.exe` often leaves gigabytes of old nested folders behind across user profiles, `%LOCALAPPDATA%\Temp\WinGet`, and Windows Update staging folders. WinDetox performs a safe native multi-profile sweep:
+  * Discovers local, domain, Microsoft Account, and Entra ID (`S-1-12-1-*`) user profiles on the PC and deletes unlocked files and empty folders older than 24 hours in each profile's `AppData\Local\Temp`, `CrashDumps`, and Windows Error Reporting (`WER`), plus `C:\Windows\Temp` and `C:\ProgramData\Microsoft\Windows\WER`.
+  * Purges finished WinGet installer downloads (immediately for the active user, 24-hour cutoff for other profiles), the Windows Delivery Optimization cache (`Delete-DeliveryOptimizationCache`), and completed Windows Update download staging files (`C:\Windows\SoftwareDistribution\Download`, automatically skipped whenever a Windows Update reboot is pending).
   * Never traverses NTFS junctions or symbolic links, silently skips any file locked by an open program, and reports total disk space reclaimed.
 
+* **Stale Print Spooler & BITS Queue Cleanup:**
+  Clears orphaned `.SPL` / `.SHD` / `.TMP` print spooler files older than 24 hours in `C:\Windows\System32\spool\PRINTERS` (cycling the `Spooler` service only when zero active or recent `< 24h` print jobs exist) and removes abandoned Background Intelligent Transfer Service (`BITS`) jobs stuck in `Error` or `TransientError` for over 24 hours (or `Suspended` for over 7 days).
+
 * **SSD Re-TRIM Optimization:**
-  Runs `Optimize-Volume -ReTrim` (with `defrag.exe /L` fallback) across internal fixed SSDs and thin-provisioned VHDX volumes after file cleanup completes. Processes virtual/thin VHDX volumes before physical host SSDs so freed blocks propagate cleanly, and automatically skips external USB drives and mechanical hard drives (HDDs).
+  Runs `Optimize-Volume -ReTrim` (with `defrag.exe /L` fallback) across internal fixed SSDs and thin-provisioned VHDX volumes after file cleanup and optional WSL2 VHDX compaction complete. Processes virtual/thin VHDX volumes before physical host SSDs so freed blocks propagate cleanly, and automatically skips external USB drives and mechanical hard drives (HDDs).
+
+* **Physical Drive SMART, Wear & Temp Check:**
+  Audits internal physical SSDs and HDDs via the native Windows Storage API (`MSFT_PhysicalDisk`, `MSFT_StorageReliabilityCounter`, and WMI `MSStorageDriver_FailurePredictStatus`). Logs drive health, temperature, SSD rated write-endurance wear percentage, and uncorrected media error counters, warning when SSD wear reaches 90%+, temperature reaches 75 C+, uncorrected errors appear, or SMART predicts failure. Automatically excludes USB drives and exempts Hyper-V / virtual VHDX disks from missing-sensor false warnings.
+
+* **Device Manager Hardware & Driver Error Check:**
+  Audits Plug and Play (`Win32_PnpEntity`) devices for non-zero `ConfigManagerErrorCode` fault states. Ignores disconnected phantom devices (Code 45), notes intentionally user-disabled devices (Code 22) as informational only, flags devices awaiting a restart (Code 14) for the post-run reboot prompt, and reports broken or missing drivers (such as Code 28 or Code 43) in plain English.
+
+* **WMI Repository & Core Services Check (+ Post-Run WMI Salvage):**
+  Probes core Windows 11 CIM namespaces alongside a bounded `winmgmt.exe /verifyrepository` check and verifies mandatory always-on Windows services (`RpcSs`, `DcomLaunch`, `EventLog`, `Winmgmt`, `Schedule`, `CryptSvc`, `Dnscache`, and `mpssvc` with third-party firewall awareness, attempting a one-time self-heal start on stopped `CryptSvc`/`Dnscache`). If WMI repository inconsistency is detected, offers a non-destructive post-run `winmgmt /salvagerepository` menu after the summary report.
+
+* **Microsoft Defender Quick Malware Scan:**
+  Runs a bounded 15-minute `MpCmdRun.exe -Scan -ScanType 1` quick scan across active memory, startup locations, and system folders (skipping automatically in zero seconds if a third-party antivirus is active or Defender is in `Passive` mode). Supports pressing `[S]` at any time to skip the scan cleanly without interrupting the rest of the run, and inspects `MSFT_MpThreatDetection` afterwards to flag any detected threats.
 
 * **Online NTFS Filesystem Scan:**
   Runs zero-reboot `Repair-Volume -Scan` across internal fixed NTFS volumes. If any volume requires offline or `SpotFix` repair, WinDetox does not interrupt the run; instead it offers a guided repair menu after the summary report.
@@ -176,6 +225,12 @@ WinDetox asks all questions up front in an interactive terminal checklist (TUI),
 
 * **WSL Platform & Kernel Update (`Advanced`):**
   Checks whether Windows Subsystem for Linux is installed (skipping cleanly in zero seconds if not present) and runs `wsl.exe --update` with UTF-8 output and before/after WSL and Linux kernel version logging.
+
+* **WSL Distro Package Upgrades (`Advanced`):**
+  Discovers registered user WSL distributions (automatically skipping internal container-engine appliance distros such as `docker-desktop`), upgrades installed Linux packages non-interactively (`apt-get`, `dnf`, `apk`, `pacman`, or `zypper`), cleans package caches, and runs `fstrim` inside the distro so freed blocks are ready for VHDX compaction.
+
+* **WSL2 Virtual Disk Compaction (`Advanced`):**
+  Reclaims unused host NTFS disk space from sparse WSL2 `ext4.vhdx` virtual disks using built-in `diskpart.exe` (`attach vdisk readonly` / `compact vdisk` / `detach vdisk`), working on both Windows 11 Home and Pro without requiring Hyper-V `Optimize-VHD`. Detects running Docker Desktop sessions so active containers are never forcibly shut down, and runs right before **SSD Re-TRIM Optimization** so freed host SSD blocks are trimmed immediately.
 
 * **WinSxS Component Store Cleanup (`Advanced`):**
   Runs `dism.exe /Online /Cleanup-Image /AnalyzeComponentStore /English` first (with a live progress heartbeat), logs WinSxS store and backup sizes, and runs `/StartComponentCleanup` only when Windows reports cleanup is recommended.
@@ -191,7 +246,7 @@ To stay safe for routine unattended use without breaking logins, app upgrades, p
 * Deletes files in your `Downloads` folder
 * Wipes `C:\Windows\SoftwareDistribution\DataStore` (your Windows Update history) or `C:\Windows\Installer\$PatchCache$` (which would break future `.msi` / WinGet app upgrades and repairs)
 * Deletes protected inbox Windows folders (`IME`, `Help`, `Wallpaper`) that would trigger `DISM` / `SFC` corruption
-* Runs `DISM /ResetBase` (which would block uninstalling recent Windows Updates) or purges device driver rollback backups
+* Runs `DISM /ResetBase` (which would block uninstalling recent Windows Updates), purges device driver rollback backups, runs destructive `winmgmt /resetrepository`, or silently enables System Protection on drives where you turned it off
 * Applies undocumented registry "tweaks", telemetry hacks, or OS debloating
 
 ---
