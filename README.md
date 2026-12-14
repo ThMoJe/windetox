@@ -207,7 +207,7 @@ At the end of every run, WinDetox prints a summary table to the screen and appen
 | `Warning` | Task completed partially or detected an item that needs attention (such as a pending reboot, a still-pending app upgrade, or component store corruption queued for the post-run repair menu). |
 | `Failed` | Task encountered an unexpected error; check the log file for the raw error message. |
 
-During unattended execution, WinDetox temporarily disables Console QuickEdit mode so clicking inside the terminal window cannot accidentally pause the run, and restores your original console mode automatically on exit.
+During unattended execution, WinDetox temporarily disables Console QuickEdit mode so clicking inside the terminal window cannot accidentally pause the run, and restores your original console mode automatically on exit. It also prevents Windows from entering system sleep while unattended tasks are running (allowing the display to dim normally) and uses a single-instance lock so two WinDetox sessions cannot run concurrently.
 
 ---
 

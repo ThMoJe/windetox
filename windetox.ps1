@@ -53,11 +53,28 @@ if ([string]::IsNullOrWhiteSpace($PSCommandPath) -and [string]::IsNullOrWhiteSpa
         $tempPath   = Join-Path $installDir ("windetox_download_" + [guid]::NewGuid().ToString("N") + ".tmp")
 
         Write-Host "WinDetox: Staging verified release locally for UAC elevation and PowerShell 7 handoff..." -ForegroundColor Cyan
+        $headers = @{
+            "Cache-Control" = "no-cache"
+            "Pragma"        = "no-cache"
+            "User-Agent"    = "WinDetox-Launcher"
+        }
         $oldProgress = $ProgressPreference
         try {
             $ProgressPreference = "SilentlyContinue"
-            $sumsText = Invoke-RestMethod -Uri "$baseUrl/SHA256SUMS.txt" -UseBasicParsing
-            Invoke-WebRequest -Uri "$baseUrl/windetox.ps1" -OutFile $tempPath -UseBasicParsing
+            $maxAttempts = 2
+            $sumsText = $null
+            for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+                $cb = [DateTime]::UtcNow.Ticks
+                try {
+                    $sumsText = Invoke-RestMethod -Uri "$baseUrl/SHA256SUMS.txt?cb=$cb" -Headers $headers -TimeoutSec 30 -UseBasicParsing
+                    Invoke-WebRequest -Uri "$baseUrl/windetox.ps1?cb=$cb" -Headers $headers -TimeoutSec 30 -OutFile $tempPath -UseBasicParsing
+                    break
+                } catch {
+                    if ($attempt -ge $maxAttempts) { throw }
+                    Write-Host "WinDetox: Transient download error ($($_.Exception.Message)). Retrying in 2 seconds..." -ForegroundColor Yellow
+                    Start-Sleep -Seconds 2
+                }
+            }
 
             if ($sumsText -notmatch '(?m)^([0-9a-fA-F]{64})\s+\*?windetox\.ps1\s*$') {
                 throw "Could not parse expected SHA-256 hash for windetox.ps1 from SHA256SUMS.txt."
@@ -89,6 +106,7 @@ if ([string]::IsNullOrWhiteSpace($PSCommandPath) -and [string]::IsNullOrWhiteSpa
 $ErrorActionPreference = "Stop"
 $ScriptPath = $PSScriptRoot
 if (-not $ScriptPath) { $ScriptPath = Split-Path -Parent $MyInvocation.MyCommand.Path }
+$LogFileResolution = $null
 if (-not [string]::IsNullOrWhiteSpace($LogFilePath)) {
     $LogFile = $LogFilePath
 } else {
@@ -101,8 +119,151 @@ $Global:RebootReasons = @()
 $Global:DefenderUpdatedByWu = $false
 
 # ---------------------------------------------------------------------------
-# HELPER: LOGGING
+# HELPER: CONSOLE TITLE, WRITABLE LOG RESOLUTION, SINGLE-INSTANCE LOCK, & LOGGING
 # ---------------------------------------------------------------------------
+function Set-ConsoleWindowTitle {
+    param ([string]$Title)
+    try {
+        if ($host -and $host.UI -and $host.UI.RawUI) {
+            $host.UI.RawUI.WindowTitle = $Title
+        }
+    } catch {}
+}
+
+function Resolve-WritableLogFilePath {
+    param (
+        [string]$PreferredDir,
+        [Parameter(Mandatory = $true)]
+        [string]$FileName,
+        [string[]]$FallbackDirs = @()
+    )
+
+    $candidates = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($PreferredDir)) {
+        $candidates.Add($PreferredDir) | Out-Null
+    }
+    if ($FallbackDirs -and $FallbackDirs.Count -gt 0) {
+        foreach ($d in $FallbackDirs) {
+            if (-not [string]::IsNullOrWhiteSpace($d)) { $candidates.Add($d) | Out-Null }
+        }
+    } else {
+        if ($env:LOCALAPPDATA) { $candidates.Add((Join-Path -Path $env:LOCALAPPDATA -ChildPath "WinDetox")) | Out-Null }
+        if ($env:TEMP) { $candidates.Add($env:TEMP) | Out-Null }
+    }
+
+    $seen = @{}
+    $ordered = @()
+    foreach ($dir in $candidates) {
+        $key = $dir.TrimEnd('\', '/').ToLowerInvariant()
+        if (-not $seen.ContainsKey($key)) {
+            $seen[$key] = $true
+            $ordered += $dir
+        }
+    }
+
+    $fallbackReason = ""
+    $firstDir = if ($ordered.Count -gt 0) { $ordered[0] } else { "" }
+
+    for ($i = 0; $i -lt $ordered.Count; $i++) {
+        $dir = $ordered[$i]
+        try {
+            if (-not (Test-Path -LiteralPath $dir -PathType Container)) {
+                New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null
+            }
+            $candidatePath = Join-Path -Path $dir -ChildPath $FileName
+            $fs = New-Object System.IO.FileStream($candidatePath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
+            $fs.Dispose()
+            return [PSCustomObject]@{
+                LogPath        = $candidatePath
+                UsedFallback   = ($i -gt 0)
+                PreferredDir   = $firstDir
+                FallbackReason = $fallbackReason
+            }
+        } catch {
+            if ($i -eq 0) {
+                $fallbackReason = $_.Exception.Message
+            }
+        }
+    }
+
+    $lastResortDir = if ($env:TEMP) { $env:TEMP } else { "." }
+    return [PSCustomObject]@{
+        LogPath        = (Join-Path -Path $lastResortDir -ChildPath $FileName)
+        UsedFallback   = $true
+        PreferredDir   = $firstDir
+        FallbackReason = if ($fallbackReason) { $fallbackReason } else { "No writable log directory found." }
+    }
+}
+
+function Enter-SingleInstanceLock {
+    param (
+        [string]$MutexName = "WinDetox_ActiveRun"
+    )
+
+    $candidateNames = @("Global\$MutexName", "Local\$MutexName")
+    foreach ($fullName in $candidateNames) {
+        $mutex = $null
+        try {
+            $mutex = New-Object System.Threading.Mutex($false, $fullName)
+            $acquired = $false
+            $wasAbandoned = $false
+            try {
+                $acquired = $mutex.WaitOne(0, $false)
+            } catch [System.Threading.AbandonedMutexException] {
+                $acquired = $true
+                $wasAbandoned = $true
+            }
+            if (-not $acquired) {
+                $mutex.Dispose()
+                return [PSCustomObject]@{
+                    Acquired     = $false
+                    Mutex        = $null
+                    Name         = $fullName
+                    WasAbandoned = $false
+                    ErrorMessage = ""
+                }
+            }
+            return [PSCustomObject]@{
+                Acquired     = $true
+                Mutex        = $mutex
+                Name         = $fullName
+                WasAbandoned = $wasAbandoned
+                ErrorMessage = ""
+            }
+        } catch [System.UnauthorizedAccessException] {
+            if ($mutex) { try { $mutex.Dispose() } catch {} }
+            continue
+        } catch {
+            if ($mutex) { try { $mutex.Dispose() } catch {} }
+            if ($fullName -like "Global\*") { continue }
+            return [PSCustomObject]@{
+                Acquired     = $true
+                Mutex        = $null
+                Name         = $fullName
+                WasAbandoned = $false
+                ErrorMessage = $_.Exception.Message
+            }
+        }
+    }
+
+    return [PSCustomObject]@{
+        Acquired     = $true
+        Mutex        = $null
+        Name         = ""
+        WasAbandoned = $false
+        ErrorMessage = "Mutex unavailable; continuing without lock."
+    }
+}
+
+function Exit-SingleInstanceLock {
+    param ([object]$LockState)
+    if ($LockState -and $LockState.Mutex) {
+        try { $LockState.Mutex.ReleaseMutex() } catch {}
+        try { $LockState.Mutex.Dispose() } catch {}
+        $LockState.Mutex = $null
+    }
+}
+
 function Write-Log {
     param ([string]$Message, [string]$Type = "INFO")
     $TimeStamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
@@ -133,7 +294,7 @@ function Invoke-MaintenanceTask {
     Write-Host "--------------------------------------------------" -ForegroundColor Gray
     
     # Update PowerShell Window Title
-    $host.ui.RawUI.WindowTitle = "WinDetox: Running $TaskName..."
+    Set-ConsoleWindowTitle -Title "WinDetox: Running $TaskName..."
 
     Write-Log "Starting Task: $TaskName" "INFO"
 
@@ -168,7 +329,8 @@ function Get-WingetUpgradeSnapshot {
         [Parameter(Mandatory = $true)]
         [string]$WingetPath,
         [ValidateSet("all", "machine", "user")]
-        [string]$Scope = "all"
+        [string]$Scope = "all",
+        [int]$TimeoutSeconds = 180
     )
 
     $scopeArg = if ($Scope -ne "all") { " --scope $Scope" } else { "" }
@@ -189,12 +351,43 @@ function Get-WingetUpgradeSnapshot {
 
     $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
     $stderrTask = $proc.StandardError.ReadToEndAsync()
-    $proc.WaitForExit()
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $nextHeartbeatSec = 30
+    $timedOut = $false
+    $stdout = ""
+    $stderr = ""
+    $exitCode = -1
 
-    $stdout = $stdoutTask.GetAwaiter().GetResult()
-    $stderr = $stderrTask.GetAwaiter().GetResult()
-    $exitCode = $proc.ExitCode
-    $proc.Dispose()
+    try {
+        while (-not $proc.WaitForExit(1000)) {
+            if ($sw.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
+                $timedOut = $true
+                try { $proc.Kill() } catch {}
+                break
+            }
+            if ($sw.Elapsed.TotalSeconds -ge $nextHeartbeatSec) {
+                Write-Host (" -> Still querying Winget upgrade catalog ({0}s elapsed)..." -f [int]$sw.Elapsed.TotalSeconds) -ForegroundColor Gray
+                $nextHeartbeatSec += 30
+            }
+        }
+
+        if ($timedOut) {
+            return [PSCustomObject]@{
+                ExitCode = -1
+                TimedOut = $true
+                Packages = @()
+                Notices  = @()
+                StdErr   = "Timed out after $TimeoutSeconds seconds."
+            }
+        }
+
+        $stdout = if ($stdoutTask.Wait(5000)) { $stdoutTask.GetAwaiter().GetResult() } else { "" }
+        $stderr = if ($stderrTask.Wait(5000)) { $stderrTask.GetAwaiter().GetResult() } else { "" }
+        $exitCode = [int]$proc.ExitCode
+    } finally {
+        $sw.Stop()
+        $proc.Dispose()
+    }
 
     $cleanLines = @()
     foreach ($rawLine in ($stdout -split "`r?`n")) {
@@ -245,9 +438,101 @@ function Get-WingetUpgradeSnapshot {
 
     return [PSCustomObject]@{
         ExitCode = $exitCode
+        TimedOut = $false
         Packages = $packages
         Notices  = $notices
-        StdErr   = $stderr.Trim()
+        StdErr   = if ($stderr) { $stderr.Trim() } else { "" }
+    }
+}
+
+function Invoke-WingetSourceRefresh {
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]$WingetPath,
+        [int]$TimeoutSeconds = 120,
+        [switch]$RunAsStandardUser
+    )
+
+    $refreshArgs = "source update --disable-interactivity"
+    if ($RunAsStandardUser) {
+        try {
+            $timeoutMins = [Math]::Max(2, [int][Math]::Ceiling($TimeoutSeconds / 60.0))
+            $res = Invoke-WingetAsStandardUser -WingetPath $WingetPath -WingetArgs $refreshArgs -TimeoutMinutes $timeoutMins
+            if ($res.SkippedAsWarning) {
+                return [PSCustomObject]@{
+                    Success          = $false
+                    TimedOut         = $false
+                    ExitCode         = -1
+                    StdErr           = $res.WarningMessage
+                    SkippedAsWarning = $true
+                }
+            }
+            return [PSCustomObject]@{
+                Success          = ([int]$res.ExitCode -eq 0)
+                TimedOut         = $false
+                ExitCode         = [int]$res.ExitCode
+                StdErr           = ""
+                SkippedAsWarning = $false
+            }
+        } catch {
+            return [PSCustomObject]@{
+                Success          = $false
+                TimedOut         = ($_.Exception.Message -match 'timed out')
+                ExitCode         = -1
+                StdErr           = $_.Exception.Message
+                SkippedAsWarning = $false
+            }
+        }
+    }
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $WingetPath
+    $psi.Arguments = $refreshArgs
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    $proc.Start() | Out-Null
+
+    $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+    $stderrTask = $proc.StandardError.ReadToEndAsync()
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $timedOut = $false
+
+    try {
+        while (-not $proc.WaitForExit(1000)) {
+            if ($sw.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
+                $timedOut = $true
+                try { $proc.Kill() } catch {}
+                break
+            }
+        }
+        if ($timedOut) {
+            return [PSCustomObject]@{
+                Success          = $false
+                TimedOut         = $true
+                ExitCode         = -1
+                StdErr           = "winget source update timed out after $TimeoutSeconds seconds."
+                SkippedAsWarning = $false
+            }
+        }
+        $null = if ($stdoutTask.Wait(5000)) { $stdoutTask.GetAwaiter().GetResult() } else { "" }
+        $stderrText = if ($stderrTask.Wait(5000)) { $stderrTask.GetAwaiter().GetResult() } else { "" }
+        return [PSCustomObject]@{
+            Success          = ([int]$proc.ExitCode -eq 0)
+            TimedOut         = $false
+            ExitCode         = [int]$proc.ExitCode
+            StdErr           = if ($stderrText) { $stderrText.Trim() } else { "" }
+            SkippedAsWarning = $false
+        }
+    } finally {
+        $sw.Stop()
+        $proc.Dispose()
     }
 }
 
@@ -332,6 +617,87 @@ try {
 "@
 }
 
+function Read-IncrementalLogLines {
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]$FilePath,
+        [Parameter(Mandatory = $true)]
+        [ref]$Offset,
+        [switch]$FlushRemainder
+    )
+
+    $lines = New-Object System.Collections.Generic.List[string]
+    if (-not (Test-Path -LiteralPath $FilePath)) {
+        return @()
+    }
+
+    try {
+        $fs = New-Object System.IO.FileStream($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try {
+            $len = [long]$fs.Length
+            if ($len -lt [long]$Offset.Value) {
+                $Offset.Value = [long]0
+            }
+
+            while ($true) {
+                $avail = $len - [long]$Offset.Value
+                if ($avail -le 0) { break }
+                $toRead = [int][Math]::Min($avail, [long]1048576)
+                $null = $fs.Seek([long]$Offset.Value, [System.IO.SeekOrigin]::Begin)
+                $buf = New-Object byte[] $toRead
+                $readBytes = $fs.Read($buf, 0, $toRead)
+                if ($readBytes -le 0) { break }
+
+                $consumeLen = 0
+                if ($FlushRemainder) {
+                    $consumeLen = $readBytes
+                } else {
+                    $lastNl = [Array]::LastIndexOf($buf, [byte]10, ($readBytes - 1), $readBytes)
+                    if ($lastNl -ge 0) {
+                        $consumeLen = $lastNl + 1
+                    }
+                }
+
+                if ($consumeLen -le 0) { break }
+
+                $startIdx = 0
+                if ([long]$Offset.Value -eq 0 -and $consumeLen -ge 3 -and $buf[0] -eq 0xEF -and $buf[1] -eq 0xBB -and $buf[2] -eq 0xBF) {
+                    $startIdx = 3
+                }
+                $chunkText = [System.Text.Encoding]::UTF8.GetString($buf, $startIdx, ($consumeLen - $startIdx))
+                $Offset.Value = [long]$Offset.Value + [long]$consumeLen
+                foreach ($ln in ($chunkText -split "`r?`n")) {
+                    if (-not [string]::IsNullOrWhiteSpace($ln)) {
+                        $lines.Add($ln) | Out-Null
+                    }
+                }
+                if ($consumeLen -lt $readBytes) { break }
+            }
+        } finally {
+            $fs.Dispose()
+        }
+    } catch {}
+
+    return @($lines)
+}
+
+function Get-InteractiveDesktopUser {
+    try {
+        $currentSessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+        $explorers = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'explorer.exe' AND SessionId = $currentSessionId" -ErrorAction Stop)
+        foreach ($exp in $explorers) {
+            $owner = Invoke-CimMethod -InputObject $exp -MethodName GetOwner -ErrorAction SilentlyContinue
+            if ($owner -and $owner.ReturnValue -eq 0 -and -not [string]::IsNullOrWhiteSpace($owner.User)) {
+                if (-not [string]::IsNullOrWhiteSpace($owner.Domain)) {
+                    return "$($owner.Domain)\$($owner.User)"
+                }
+                return "$($owner.User)"
+            }
+        }
+    } catch {}
+    return $null
+}
+
 function Invoke-WingetAsStandardUser {
     param (
         [Parameter(Mandatory = $true)]
@@ -340,6 +706,18 @@ function Invoke-WingetAsStandardUser {
         [string]$WingetArgs,
         [int]$TimeoutMinutes = 15
     )
+
+    $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $desktopUser = Get-InteractiveDesktopUser
+    if ($desktopUser -and ($desktopUser -ine $currentUser)) {
+        $otsMsg = "Over-the-Shoulder UAC detected: elevated account ($currentUser) differs from signed-in desktop user ($desktopUser). User-scope WinGet packages belong to '$desktopUser'; run 'winget upgrade --all --scope user' directly in a non-elevated terminal as '$desktopUser'."
+        return [PSCustomObject]@{
+            ExitCode         = -1
+            Lines            = @()
+            SkippedAsWarning = $true
+            WarningMessage   = $otsMsg
+        }
+    }
 
     $runId      = [Guid]::NewGuid().ToString("N").Substring(0, 12)
     $taskName   = "WinDetox_WingetUser_$runId"
@@ -355,39 +733,22 @@ function Invoke-WingetAsStandardUser {
     $rootFolder = $null
     $registeredTask = $null
     $taskRegistered = $false
-    $bytesRead = [long]0
-    $streamedLines = @()
 
     $DrainOutput = {
-        if (-not (Test-Path -LiteralPath $outPath)) { return }
-        try {
-            $fs = New-Object System.IO.FileStream($outPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
-            try {
-                if ($fs.Length -gt $script:wingetBytesRead) {
-                    $fs.Seek($script:wingetBytesRead, [System.IO.SeekOrigin]::Begin) | Out-Null
-                    $sr = New-Object System.IO.StreamReader($fs, [System.Text.Encoding]::UTF8, $true)
-                    $chunk = $sr.ReadToEnd()
-                    $script:wingetBytesRead = $fs.Position
-                    if ($chunk) {
-                        foreach ($ln in ($chunk -split "`r?`n")) {
-                            if (-not [string]::IsNullOrWhiteSpace($ln)) {
-                                Write-Host "  $ln" -ForegroundColor Gray
-                                $script:wingetStreamedLines += $ln
-                            }
-                        }
-                    }
-                }
-            } finally {
-                $fs.Dispose()
-            }
-        } catch {}
+        param([switch]$Flush)
+        $offRef = [long]$script:wingetBytesRead
+        $newLines = @(Read-IncrementalLogLines -FilePath $outPath -Offset ([ref]$offRef) -FlushRemainder:$Flush)
+        $script:wingetBytesRead = $offRef
+        foreach ($ln in $newLines) {
+            Write-Host "  $ln" -ForegroundColor Gray
+            $script:wingetStreamedLines += $ln
+        }
     }
 
     $script:wingetBytesRead = [long]0
     $script:wingetStreamedLines = @()
 
     try {
-        $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
         $ps51Exe = Join-Path -Path $env:SystemRoot -ChildPath "System32\WindowsPowerShell\v1.0\powershell.exe"
 
         $ts = New-Object -ComObject Schedule.Service
@@ -409,13 +770,29 @@ function Invoke-WingetAsStandardUser {
         $action.Path = $ps51Exe
         $action.Arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$runnerPath`""
 
-        # 6 = TASK_CREATE_OR_UPDATE, 3 = TASK_LOGON_INTERACTIVE_TOKEN
-        $registeredTask = $rootFolder.RegisterTaskDefinition($taskName, $taskDef, 6, $currentUser, $null, 3)
-        $taskRegistered = $true
+        try {
+            # 6 = TASK_CREATE_OR_UPDATE, 3 = TASK_LOGON_INTERACTIVE_TOKEN
+            $registeredTask = $rootFolder.RegisterTaskDefinition($taskName, $taskDef, 6, $currentUser, $null, 3)
+            $taskRegistered = $true
 
-        Write-Log "Launching non-elevated Scheduled Task '$taskName' as '$currentUser' (RunLevel: Limited)." "INFO"
-        Write-Host " -> Running as standard user ($currentUser)..." -ForegroundColor Cyan
-        $registeredTask.Run($null) | Out-Null
+            Write-Log "Launching non-elevated Scheduled Task '$taskName' as '$currentUser' (RunLevel: Limited)." "INFO"
+            Write-Host " -> Running as standard user ($currentUser)..." -ForegroundColor Cyan
+            $registeredTask.Run($null) | Out-Null
+        } catch {
+            $comHr = if ($_.Exception -and $null -ne $_.Exception.HResult) { "0x$(([int]$_.Exception.HResult).ToString('X8'))" } else { "" }
+            $comMsg = $_.Exception.Message
+            if ($comHr -in @("0x80070520", "0x80041316", "0x80070005", "0x80070534") -or $comMsg -match '0x80070520|0x80041316|no such logon session|interactive') {
+                $targetHint = if ($desktopUser) { $desktopUser } else { "the signed-in desktop user" }
+                $warnMsg = "Could not start non-elevated interactive task for '$currentUser' ($comHr): $comMsg. This commonly happens under Over-the-Shoulder UAC or remote sessions; run 'winget upgrade --all --scope user' directly in a non-elevated terminal as $targetHint."
+                return [PSCustomObject]@{
+                    ExitCode         = -1
+                    Lines            = @()
+                    SkippedAsWarning = $true
+                    WarningMessage   = $warnMsg
+                }
+            }
+            throw
+        }
 
         $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
         $startGrace = (Get-Date).AddSeconds(5)
@@ -445,9 +822,9 @@ function Invoke-WingetAsStandardUser {
             }
         }
 
-        # Final drain of any remaining output lines
+        # Final drain of any remaining output lines (flushing trailing partial lines)
         Start-Sleep -Milliseconds 200
-        & $DrainOutput
+        & $DrainOutput -Flush
 
         if ($timedOut) {
             throw "Non-elevated Winget User pass timed out after $TimeoutMinutes minutes."
@@ -464,8 +841,10 @@ function Invoke-WingetAsStandardUser {
         }
 
         return [PSCustomObject]@{
-            ExitCode = $finalExitCode
-            Lines    = @($script:wingetStreamedLines)
+            ExitCode         = $finalExitCode
+            Lines            = @($script:wingetStreamedLines)
+            SkippedAsWarning = $false
+            WarningMessage   = ""
         }
     } finally {
         if ($taskRegistered -and $rootFolder) {
@@ -484,7 +863,8 @@ function Invoke-WingetDirect {
         [Parameter(Mandatory = $true)]
         [string]$WingetPath,
         [Parameter(Mandatory = $true)]
-        [string]$WingetArgs
+        [string]$WingetArgs,
+        [int]$TimeoutMinutes = 20
     )
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -504,18 +884,42 @@ function Invoke-WingetDirect {
     $stderrTask = $proc.StandardError.ReadToEndAsync()
     $lines = New-Object System.Collections.Generic.List[string]
     $exitCode = -1
+    $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
+    $timedOut = $false
 
     try {
-        while ($null -ne ($rawLine = $proc.StandardOutput.ReadLine())) {
-            $line = ($rawLine -split "`r")[-1]
-            $line = [regex]::Replace($line, "\x1B\[[0-9;]*[A-Za-z]", "").TrimEnd()
-            if ([string]::IsNullOrWhiteSpace($line)) { continue }
-            if ($line -match '^\s*[-\\|/]\s*$') { continue }
-            Write-Host "  $line" -ForegroundColor Gray
-            $lines.Add($line) | Out-Null
+        $readTask = $proc.StandardOutput.ReadLineAsync()
+        while ($true) {
+            if ($readTask.Wait(500)) {
+                $rawLine = $readTask.GetAwaiter().GetResult()
+                if ($null -eq $rawLine) { break }
+                $line = ($rawLine -split "`r")[-1]
+                $line = [regex]::Replace($line, "\x1B\[[0-9;]*[A-Za-z]", "").TrimEnd()
+                if (-not [string]::IsNullOrWhiteSpace($line) -and ($line -notmatch '^\s*[-\\|/]\s*$')) {
+                    Write-Host "  $line" -ForegroundColor Gray
+                    $lines.Add($line) | Out-Null
+                }
+                $readTask = $proc.StandardOutput.ReadLineAsync()
+            } elseif ((Get-Date) -ge $deadline) {
+                $timedOut = $true
+                try { $proc.Kill() } catch {}
+                break
+            }
         }
-        $proc.WaitForExit()
-        $stderrText = $stderrTask.GetAwaiter().GetResult()
+
+        if ($timedOut) {
+            throw "Elevated Winget pass timed out after $TimeoutMinutes minutes."
+        }
+
+        while (-not $proc.WaitForExit(500)) {
+            if ((Get-Date) -ge $deadline) {
+                $timedOut = $true
+                try { $proc.Kill() } catch {}
+                throw "Elevated Winget pass timed out after $TimeoutMinutes minutes."
+            }
+        }
+
+        $stderrText = if ($stderrTask.Wait(5000)) { $stderrTask.GetAwaiter().GetResult() } else { "" }
         if (-not [string]::IsNullOrWhiteSpace($stderrText)) {
             foreach ($eLine in ($stderrText -split "`r?`n")) {
                 if (-not [string]::IsNullOrWhiteSpace($eLine)) {
@@ -619,6 +1023,18 @@ function Invoke-WingetScopePass {
             return
         }
 
+        if ($RunAsStandardUser) {
+            $elevatedUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+            $desktopUser = Get-InteractiveDesktopUser
+            if ($desktopUser -and ($desktopUser -ine $elevatedUser)) {
+                $otsMsg = "Over-the-Shoulder UAC detected: elevated account ($elevatedUser) differs from signed-in desktop user ($desktopUser). User-scope WinGet packages belong to '$desktopUser'; run 'winget upgrade --all --scope user' directly in a non-elevated terminal as '$desktopUser'."
+                Write-Log "Winget ($Scope): $otsMsg" "WARNING"
+                Write-Host " -> Warning: $otsMsg" -ForegroundColor Yellow
+                $Global:CurrentTaskStatus = "Warning"
+                return
+            }
+        }
+
         $NoUpgradeCodes = @(
             -1978335189, # 0x8A15002B: No applicable upgrade found
             -1978335212, # 0x8A150014: No installed package found matching input criteria
@@ -634,8 +1050,31 @@ function Invoke-WingetScopePass {
         $BeforeSnapshot = Get-WingetUpgradeSnapshot -WingetPath $wingetExe -Scope $Scope
         $BeforeCodeHex = "0x$(([int]$BeforeSnapshot.ExitCode).ToString('X8'))"
 
+        if ($BeforeSnapshot.TimedOut -or ($BeforeSnapshot.ExitCode -ne 0 -and ($NoUpgradeCodes -notcontains $BeforeSnapshot.ExitCode))) {
+            $failDetail = if ($BeforeSnapshot.TimedOut) { "timed out" } else { "exit code $($BeforeSnapshot.ExitCode) ($BeforeCodeHex)" }
+            Write-Log "Initial Winget upgrade check ($Scope) failed ($failDetail). Running 1x 'winget source update' self-heal before retrying..." "WARNING"
+            Write-Host " -> Winget catalog check failed ($failDetail). Refreshing Winget sources once and retrying..." -ForegroundColor Yellow
+
+            $refreshResult = Invoke-WingetSourceRefresh -WingetPath $wingetExe -TimeoutSeconds 120 -RunAsStandardUser:$RunAsStandardUser
+            if ($refreshResult.SkippedAsWarning) {
+                Write-Log "Winget ($Scope): $($refreshResult.StdErr)" "WARNING"
+                Write-Host " -> Warning: $($refreshResult.StdErr)" -ForegroundColor Yellow
+                $Global:CurrentTaskStatus = "Warning"
+                return
+            }
+            $refreshHex = "0x$(([int]$refreshResult.ExitCode).ToString('X8'))"
+            Write-Log "Winget source refresh ($Scope) completed: Success=$($refreshResult.Success), TimedOut=$($refreshResult.TimedOut), ExitCode=$($refreshResult.ExitCode) ($refreshHex)." "INFO"
+
+            $BeforeSnapshot = Get-WingetUpgradeSnapshot -WingetPath $wingetExe -Scope $Scope
+            $BeforeCodeHex = "0x$(([int]$BeforeSnapshot.ExitCode).ToString('X8'))"
+        }
+
         foreach ($notice in $BeforeSnapshot.Notices) {
             Write-Log "Winget notice ($Scope): $notice" "INFO"
+        }
+
+        if ($BeforeSnapshot.TimedOut) {
+            throw "Winget upgrade check ($Scope) timed out even after refreshing Winget sources."
         }
 
         if ($BeforeSnapshot.ExitCode -ne 0 -and ($NoUpgradeCodes -notcontains $BeforeSnapshot.ExitCode)) {
@@ -661,6 +1100,12 @@ function Invoke-WingetScopePass {
 
         if ($RunAsStandardUser) {
             $runResult = Invoke-WingetAsStandardUser -WingetPath $wingetExe -WingetArgs $WingetArgs
+            if ($runResult.SkippedAsWarning) {
+                Write-Log "Winget ($Scope): $($runResult.WarningMessage)" "WARNING"
+                Write-Host " -> Warning: $($runResult.WarningMessage)" -ForegroundColor Yellow
+                $Global:CurrentTaskStatus = "Warning"
+                return
+            }
         } else {
             $runResult = Invoke-WingetDirect -WingetPath $wingetExe -WingetArgs $WingetArgs
         }
@@ -672,6 +1117,15 @@ function Invoke-WingetScopePass {
 
         # Re-check pending upgrades for this scope to accurately log what succeeded vs. remained pending
         $AfterSnapshot = Get-WingetUpgradeSnapshot -WingetPath $wingetExe -Scope $Scope
+        if ($AfterSnapshot.TimedOut) {
+            if ($RebootRequiredCodes -contains $ExitCode) {
+                $Global:RebootReasons += "Winget ($Scope) app upgrade requires a reboot"
+            }
+            Write-Log "Winget ($Scope) post-upgrade verification snapshot timed out (upgrade ExitCode: $ExitCode / $ExitCodeHex). Cannot confirm which packages completed." "WARNING"
+            Write-Host " -> Warning: Winget ($Scope) post-upgrade check timed out (ExitCode: $ExitCodeHex). Check log or re-run to verify." -ForegroundColor Yellow
+            $Global:CurrentTaskStatus = "Warning"
+            return
+        }
         $PendingAfter = @($AfterSnapshot.Packages)
 
         $AfterMap = @{}
@@ -722,6 +1176,13 @@ function Invoke-WingetScopePass {
 
                 if ($RunAsStandardUser) {
                     $retryResult = Invoke-WingetAsStandardUser -WingetPath $wingetExe -WingetArgs $retryArgs
+                    if ($retryResult.SkippedAsWarning) {
+                        Write-Log "Winget ($Scope): $($retryResult.WarningMessage)" "WARNING"
+                        Write-Host " -> Warning: $($retryResult.WarningMessage)" -ForegroundColor Yellow
+                        $AllRetriesClean = $false
+                        $LastRetryExitCode = -1
+                        break
+                    }
                 } else {
                     $retryResult = Invoke-WingetDirect -WingetPath $wingetExe -WingetArgs $retryArgs
                 }
@@ -740,6 +1201,15 @@ function Invoke-WingetScopePass {
 
             # Re-snapshot pending upgrades after targeted --force retries
             $AfterSnapshot = Get-WingetUpgradeSnapshot -WingetPath $wingetExe -Scope $Scope
+            if ($AfterSnapshot.TimedOut) {
+                if ($RebootRequired) {
+                    $Global:RebootReasons += "Winget ($Scope) app upgrade requires a reboot"
+                }
+                Write-Log "Winget ($Scope) post-retry verification snapshot timed out. Cannot confirm final package versions." "WARNING"
+                Write-Host " -> Warning: Winget ($Scope) post-retry check timed out. Re-run to verify remaining upgrades." -ForegroundColor Yellow
+                $Global:CurrentTaskStatus = "Warning"
+                return
+            }
             $PendingAfter = @($AfterSnapshot.Packages)
 
             $AfterMap = @{}
@@ -1954,16 +2424,17 @@ function Get-PendingRebootStatus {
 # ---------------------------------------------------------------------------
 # WINDETOX HELPERS: SFC CBS.LOG PARSER, SERVICING REBOOT CHECK, & QUICKEDIT GUARD
 # ---------------------------------------------------------------------------
-function Disable-ConsoleQuickEdit {
-    try {
-        if (-not ("ConsoleQuickEditHelper" -as [type])) {
-            $cs = @'
+function Initialize-ConsoleNativeHelper {
+    if (-not ("ConsoleQuickEditHelper" -as [type])) {
+        $cs = @'
 using System;
 using System.Runtime.InteropServices;
 public static class ConsoleQuickEditHelper {
     private const int STD_INPUT_HANDLE = -10;
     private const uint ENABLE_QUICK_EDIT_MODE = 0x0040;
     private const uint ENABLE_EXTENDED_FLAGS = 0x0080;
+    private const uint ES_CONTINUOUS = 0x80000000;
+    private const uint ES_SYSTEM_REQUIRED = 0x00000001;
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr GetStdHandle(int nStdHandle);
@@ -1973,6 +2444,9 @@ public static class ConsoleQuickEditHelper {
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint SetThreadExecutionState(uint esFlags);
 
     public static bool TryDisableQuickEdit(out uint originalMode) {
         originalMode = 0;
@@ -1988,10 +2462,23 @@ public static class ConsoleQuickEditHelper {
         if (handle == IntPtr.Zero || handle == new IntPtr(-1)) return false;
         return SetConsoleMode(handle, originalMode);
     }
+
+    public static bool TryPreventSleep() {
+        return SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) != 0;
+    }
+
+    public static bool TryAllowSleep() {
+        return SetThreadExecutionState(ES_CONTINUOUS) != 0;
+    }
 }
 '@
-            Add-Type -TypeDefinition $cs -ErrorAction Stop
-        }
+        Add-Type -TypeDefinition $cs -ErrorAction Stop
+    }
+}
+
+function Disable-ConsoleQuickEdit {
+    try {
+        Initialize-ConsoleNativeHelper
         [uint32]$origMode = 0
         $ok = [ConsoleQuickEditHelper]::TryDisableQuickEdit([ref]$origMode)
         return [PSCustomObject]@{ Changed = $ok; OriginalMode = $origMode }
@@ -2007,6 +2494,23 @@ function Restore-ConsoleQuickEdit {
             [ConsoleQuickEditHelper]::TryRestoreMode([uint32]$State.OriginalMode) | Out-Null
         } catch {}
     }
+}
+
+function Enable-UnattendedWakeLock {
+    try {
+        Initialize-ConsoleNativeHelper
+        return [bool]([ConsoleQuickEditHelper]::TryPreventSleep())
+    } catch {
+        return $false
+    }
+}
+
+function Disable-UnattendedWakeLock {
+    try {
+        if ("ConsoleQuickEditHelper" -as [type]) {
+            [ConsoleQuickEditHelper]::TryAllowSleep() | Out-Null
+        }
+    } catch {}
 }
 
 function Test-IsServicingRebootPending {
@@ -2148,9 +2652,11 @@ function Write-SystemLogHeader {
     } else { "Unknown" }
     $psVer = "$($PSVersionTable.PSEdition) $($PSVersionTable.PSVersion)"
     $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $sysFreeBytes = Get-SystemDriveFreeBytes
+    $sysFreeText = if ($null -ne $sysFreeBytes) { Format-ByteSize -Bytes $sysFreeBytes } else { "Unavailable" }
 
-    Write-Log ("System: {0} | OS: Windows 11 {1} (Build {2}) | Arch: {3} | PS: {4} | User: {5}" -f `
-        $env:COMPUTERNAME, $displayVer, $buildStr, $env:PROCESSOR_ARCHITECTURE, $psVer, $user) "INFO"
+    Write-Log ("System: {0} | OS: Windows 11 {1} (Build {2}) | Arch: {3} | PS: {4} | User: {5} | SysDriveFree: {6}" -f `
+        $env:COMPUTERNAME, $displayVer, $buildStr, $env:PROCESSOR_ARCHITECTURE, $psVer, $user, $sysFreeText) "INFO"
 }
 
 function Parse-SfcCbsLines {
@@ -2612,14 +3118,15 @@ function Invoke-FileDownload {
         [string]$Uri,
         [Parameter(Mandatory = $true)]
         [string]$OutFile,
-        [hashtable]$Headers = @{ "User-Agent" = "WinDetox-Script" }
+        [hashtable]$Headers = @{ "User-Agent" = "WinDetox-Script" },
+        [int]$TimeoutSec = 180
     )
 
     Enable-Tls12
     $prevProgress = $ProgressPreference
     $ProgressPreference = "SilentlyContinue"
     try {
-        Invoke-WebRequest -Uri $Uri -OutFile $OutFile -Headers $Headers -UseBasicParsing -ErrorAction Stop
+        Invoke-WebRequest -Uri $Uri -OutFile $OutFile -Headers $Headers -TimeoutSec $TimeoutSec -UseBasicParsing -ErrorAction Stop
     } finally {
         $ProgressPreference = $prevProgress
     }
@@ -2650,24 +3157,59 @@ function Install-WingetBootstrap {
         Write-Host " -> Fetching latest official Winget release info from GitHub..." -ForegroundColor Cyan
         Write-Log "Fetching latest Winget release metadata from GitHub (arch: $arch)..." "INFO"
 
-        $release = Invoke-RestMethod -Uri "https://api.github.com/repos/microsoft/winget-cli/releases/latest" -Headers $headers -ErrorAction Stop
-        $bundleAsset = $release.assets | Where-Object { $_.name -match '^Microsoft\.DesktopAppInstaller_.*\.msixbundle$' } | Select-Object -First 1
-        if (-not $bundleAsset) {
-            throw "Could not find Microsoft.DesktopAppInstaller .msixbundle asset in GitHub release $($release.tag_name)."
+        $releaseTag   = "latest"
+        $bundleName   = $null
+        $bundleUrl    = $null
+        $bundleSizeMb = $null
+        $depZipName   = $null
+        $depZipUrl    = $null
+        $depZipSizeMb = $null
+
+        try {
+            $release = Invoke-RestMethod -Uri "https://api.github.com/repos/microsoft/winget-cli/releases/latest" -Headers $headers -TimeoutSec 30 -ErrorAction Stop
+            $bundleAsset = $release.assets | Where-Object { $_.name -match '^Microsoft\.DesktopAppInstaller_.*\.msixbundle$' } | Select-Object -First 1
+            if (-not $bundleAsset) {
+                throw "Could not find Microsoft.DesktopAppInstaller .msixbundle asset in GitHub release $($release.tag_name)."
+            }
+            $releaseTag   = [string]$release.tag_name
+            $bundleName   = [string]$bundleAsset.name
+            $bundleUrl    = [string]$bundleAsset.browser_download_url
+            $bundleSizeMb = $bundleAsset.size / 1MB
+
+            $depZipAsset = $release.assets | Where-Object { $_.name -eq "DesktopAppInstaller_Dependencies.zip" } | Select-Object -First 1
+            if ($depZipAsset) {
+                $depZipName   = [string]$depZipAsset.name
+                $depZipUrl    = [string]$depZipAsset.browser_download_url
+                $depZipSizeMb = $depZipAsset.size / 1MB
+            }
+        } catch {
+            Write-Log "GitHub API metadata lookup failed ($($_.Exception.Message)); falling back to direct latest release asset URLs." "WARNING"
+            Write-Host " -> GitHub API metadata unavailable (possible rate limit); falling back to direct release URLs..." -ForegroundColor Yellow
+            $releaseTag = "latest"
+            $bundleName = "Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle"
+            $bundleUrl  = "https://github.com/microsoft/winget-cli/releases/latest/download/$bundleName"
+            $depZipName = "DesktopAppInstaller_Dependencies.zip"
+            $depZipUrl  = "https://github.com/microsoft/winget-cli/releases/latest/download/$depZipName"
         }
 
-        $depZipAsset = $release.assets | Where-Object { $_.name -eq "DesktopAppInstaller_Dependencies.zip" } | Select-Object -First 1
-
-        $bundlePath = Join-Path -Path $tempDir -ChildPath $bundleAsset.name
-        Write-Host (" -> Downloading {0} ({1:N1} MB)..." -f $bundleAsset.name, ($bundleAsset.size / 1MB)) -ForegroundColor Cyan
-        Invoke-FileDownload -Uri $bundleAsset.browser_download_url -OutFile $bundlePath -Headers $headers
+        $bundlePath = Join-Path -Path $tempDir -ChildPath $bundleName
+        if ($null -ne $bundleSizeMb) {
+            Write-Host (" -> Downloading {0} ({1:N1} MB)..." -f $bundleName, $bundleSizeMb) -ForegroundColor Cyan
+        } else {
+            Write-Host " -> Downloading $bundleName..." -ForegroundColor Cyan
+        }
+        Invoke-FileDownload -Uri $bundleUrl -OutFile $bundlePath -Headers $headers -TimeoutSec 180
 
         $depFiles = @()
-        if ($depZipAsset) {
-            $depZipPath = Join-Path -Path $tempDir -ChildPath $depZipAsset.name
+        if ($depZipUrl) {
+            $depZipPath = Join-Path -Path $tempDir -ChildPath $depZipName
             $depExtractDir = Join-Path -Path $tempDir -ChildPath "deps"
-            Write-Host (" -> Downloading {0} ({1:N1} MB)..." -f $depZipAsset.name, ($depZipAsset.size / 1MB)) -ForegroundColor Cyan
-            Invoke-FileDownload -Uri $depZipAsset.browser_download_url -OutFile $depZipPath -Headers $headers
+            if ($null -ne $depZipSizeMb) {
+                Write-Host (" -> Downloading {0} ({1:N1} MB)..." -f $depZipName, $depZipSizeMb) -ForegroundColor Cyan
+            } else {
+                Write-Host " -> Downloading $depZipName..." -ForegroundColor Cyan
+            }
+            Invoke-FileDownload -Uri $depZipUrl -OutFile $depZipPath -Headers $headers -TimeoutSec 180
             Expand-Archive -Path $depZipPath -DestinationPath $depExtractDir -Force
 
             $archDir = Get-ChildItem -Path $depExtractDir -Directory -Recurse -ErrorAction SilentlyContinue |
@@ -2681,8 +3223,8 @@ function Install-WingetBootstrap {
             }
         }
 
-        Write-Host " -> Installing Winget ($($release.tag_name)) via Add-AppxPackage..." -ForegroundColor Cyan
-        Write-Log "Installing Winget $($release.tag_name) with $($depFiles.Count) $arch dependency package(s)..." "INFO"
+        Write-Host " -> Installing Winget ($releaseTag) via Add-AppxPackage..." -ForegroundColor Cyan
+        Write-Log "Installing Winget $releaseTag with $($depFiles.Count) $arch dependency package(s)..." "INFO"
 
         if ($depFiles.Count -gt 0) {
             try {
@@ -2712,7 +3254,7 @@ function Install-WingetBootstrap {
         }
 
         Write-Host " -> Winget installed successfully ($wingetExe)." -ForegroundColor Green
-        Write-Log "Winget installed successfully via GitHub release $($release.tag_name) ($wingetExe)." "SUCCESS"
+        Write-Log "Winget installed successfully via GitHub release $releaseTag ($wingetExe)." "SUCCESS"
         return [PSCustomObject]@{
             Success      = $true
             WingetPath   = $wingetExe
@@ -2796,7 +3338,7 @@ function Install-PowerShell7Bootstrap {
         Write-Host " -> Fetching latest official PowerShell 7 MSI ($arch) from GitHub..." -ForegroundColor Cyan
         Write-Log "Fetching latest stable PowerShell 7 $arch MSI metadata from GitHub..." "INFO"
 
-        $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/PowerShell/PowerShell/releases?per_page=10" -Headers $headers -ErrorAction Stop
+        $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/PowerShell/PowerShell/releases?per_page=10" -Headers $headers -TimeoutSec 30 -ErrorAction Stop
         $msiPattern = "^PowerShell-.*-win-$([regex]::Escape($arch))\.msi$"
         $selectedRelease = $null
         $msiAsset = $null
@@ -3023,6 +3565,28 @@ function Invoke-PrerequisiteBootstrap {
 # WINDETOX STARTUP: CHECK ADMIN PRIVILEGES (SAFE ELEVATION WITH PS 5.1 FALLBACK)
 # ---------------------------------------------------------------------------
 if (-NOT ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole] "Administrator")) {
+    $launchScriptPath = $PSCommandPath
+    if (-not [string]::IsNullOrWhiteSpace($launchScriptPath) -and ($launchScriptPath -match '^([A-Za-z]):\\')) {
+        try {
+            $driveInfo = New-Object System.IO.DriveInfo($Matches[1])
+            if ($driveInfo.DriveType -eq [System.IO.DriveType]::Network) {
+                $stageDir = if ($env:LOCALAPPDATA) { Join-Path -Path $env:LOCALAPPDATA -ChildPath "WinDetox" } else { Join-Path -Path $env:TEMP -ChildPath "WinDetox" }
+                New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+                $stagedScript = Join-Path -Path $stageDir -ChildPath "windetox.ps1"
+                Copy-Item -LiteralPath $launchScriptPath -Destination $stagedScript -Force -ErrorAction Stop
+                $srcHash = (Get-FileHash -LiteralPath $launchScriptPath -Algorithm SHA256).Hash
+                $dstHash = (Get-FileHash -LiteralPath $stagedScript -Algorithm SHA256).Hash
+                if ($srcHash -ne $dstHash) {
+                    throw "Staged copy SHA-256 verification failed."
+                }
+                Write-Host "WinDetox: Mapped network drive detected ($($Matches[1]):). Staged verified copy to $stagedScript for UAC elevation." -ForegroundColor Yellow
+                $launchScriptPath = $stagedScript
+            }
+        } catch {
+            Write-Warning "Could not stage WinDetox from mapped network drive ($($_.Exception.Message)); attempting direct elevation."
+        }
+    }
+
     $elevShell = Resolve-PwshExecutable
     if ($SimulateMissingPrereqs -eq "Pwsh" -or $SimulateMissingPrereqs -eq "Both") {
         $elevShell = $null
@@ -3037,15 +3601,28 @@ if (-NOT ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
     $argParts = @(
         "-NoProfile",
         "-ExecutionPolicy Bypass",
-        "-File `"$PSCommandPath`""
+        "-File `"$launchScriptPath`""
     )
     if ($SkipBootstrap)   { $argParts += "-SkipBootstrap" }
     if ($SkipPwshHandoff) { $argParts += "-SkipPwshHandoff" }
     if (-not [string]::IsNullOrWhiteSpace($LogFilePath)) { $argParts += "-LogFilePath `"$LogFilePath`"" }
     if ($SimulateMissingPrereqs -ne "None") { $argParts += "-SimulateMissingPrereqs $SimulateMissingPrereqs" }
 
-    Start-Process -FilePath $elevShell -ArgumentList ($argParts -join " ") -Verb RunAs
-    exit
+    try {
+        Start-Process -FilePath $elevShell -ArgumentList ($argParts -join " ") -Verb RunAs -ErrorAction Stop
+    } catch {
+        Write-Host ""
+        Write-Host "Administrator elevation was cancelled. Exiting without changes." -ForegroundColor Yellow
+        exit 1
+    }
+    exit 0
+}
+
+# Resolve a verified writable log file path once elevated (with %LOCALAPPDATA%\WinDetox -> %TEMP% fallback)
+if ([string]::IsNullOrWhiteSpace($LogFilePath)) {
+    $defaultLogName = "{0}_WinDetox_Log_{1:yyyyMMdd-HHmm}.txt" -f $env:COMPUTERNAME, (Get-Date)
+    $LogFileResolution = Resolve-WritableLogFilePath -PreferredDir $ScriptPath -FileName $defaultLogName
+    $LogFile = $LogFileResolution.LogPath
 }
 
 # Auto-handoff in-place if elevated in PS 5.1 while PowerShell 7 is already installed (anti-loop protected)
@@ -3070,7 +3647,7 @@ $BannerLine2    = "   Update & Maintenance Script for Windows 11"
 $BannerLine3    = "   $PsRuntimeLabel"
 $BannerWidth    = [Math]::Max(48, ([Math]::Max($BannerLine1.Length, [Math]::Max($BannerLine2.Length, $BannerLine3.Length)) + 3))
 $BannerBorder   = "=" * $BannerWidth
-try { $host.ui.RawUI.WindowTitle = "WinDetox$VersionBadge ($PsRuntimeLabel)" } catch {}
+Set-ConsoleWindowTitle -Title "WinDetox$VersionBadge ($PsRuntimeLabel)"
 
 Clear-Host
 Write-Host $BannerBorder -ForegroundColor Cyan
@@ -3078,8 +3655,21 @@ Write-Host $BannerLine1 -ForegroundColor White
 Write-Host $BannerLine2 -ForegroundColor Gray
 Write-Host $BannerLine3 -ForegroundColor $PsRuntimeColor
 Write-Host $BannerBorder -ForegroundColor Cyan
+$logFallbackUsed = ($LogFileResolution -and $LogFileResolution.UsedFallback)
+if (-not $logFallbackUsed -and (-not [string]::IsNullOrWhiteSpace($LogFilePath)) -and (-not [string]::IsNullOrWhiteSpace($ScriptPath))) {
+    $resolvedLogDir = Split-Path -Parent $LogFile
+    if ($resolvedLogDir -and ($resolvedLogDir.TrimEnd('\', '/') -ine $ScriptPath.TrimEnd('\', '/'))) {
+        $logFallbackUsed = $true
+    }
+}
+if ($logFallbackUsed) {
+    Write-Host "Notice: Script folder is read-only; saving log file to: $LogFile" -ForegroundColor Yellow
+}
 if ([string]::IsNullOrWhiteSpace($LogFilePath)) {
     Write-Log "WinDetox$VersionBadge started." "INFO"
+    if ($LogFileResolution -and $LogFileResolution.UsedFallback) {
+        Write-Log "Script directory '$($LogFileResolution.PreferredDir)' was not writable ($($LogFileResolution.FallbackReason)); fell back to '$LogFile'." "WARNING"
+    }
 } else {
     Write-Log "WinDetox$VersionBadge resumed in $($PSVersionTable.PSEdition) $($PSVersionTable.PSVersion) after prerequisite bootstrap." "INFO"
 }
@@ -3107,12 +3697,41 @@ if ($PSVersionTable.PSEdition -ne "Core") {
 }
 
 Write-SystemLogHeader
+$InstanceLock = Enter-SingleInstanceLock
+if (-not $InstanceLock.Acquired) {
+    Write-Log "Another WinDetox session is already running ($($InstanceLock.Name)). Exiting without changes." "WARNING"
+    Write-Host ""
+    Write-Host "Another WinDetox session is already running on this PC." -ForegroundColor Yellow
+    Write-Host "Please finish or close the active WinDetox window before starting a new run." -ForegroundColor Yellow
+    try {
+        if (-not [Console]::IsInputRedirected) {
+            Clear-ConsoleInputBuffer
+            Read-Host -Prompt "Press Enter to close"
+        }
+    } catch {}
+    exit 1
+}
+if ($InstanceLock.WasAbandoned) {
+    Write-Log "Recovered abandoned single-instance mutex ($($InstanceLock.Name)) from a previous terminated run." "WARNING"
+}
+
 $QuickEditState = Disable-ConsoleQuickEdit
 if ($QuickEditState.Changed) {
     Write-Log "Console QuickEdit mode disabled for unattended run." "INFO"
 }
+$WakeLockActive = $false
 
 try {
+$startupFreeBytes = Get-SystemDriveFreeBytes
+if ($null -ne $startupFreeBytes -and $startupFreeBytes -lt 2GB) {
+    $startupFreeStr = Format-ByteSize -Bytes $startupFreeBytes
+    $sysDriveLabel = if ($env:SystemDrive) { $env:SystemDrive } else { "C:" }
+    Write-Log "Low system drive free space detected before run ($sysDriveLabel free: $startupFreeStr; < 2 GB)." "WARNING"
+    Write-Host ""
+    Write-Host ("WARNING: Low free space on {0} ({1} free). Windows/App updates may fail (0x80070070)." -f $sysDriveLabel, $startupFreeStr) -ForegroundColor Yellow
+    Write-Host "         Tip: Consider running 'Disk & Storage' tasks first to reclaim space." -ForegroundColor Yellow
+}
+
 # ===========================================================================
 # PHASE 1: UP-FRONT INTERACTIVE CHECKLIST
 # ===========================================================================
@@ -3160,6 +3779,10 @@ Write-Host "Running selected tasks unattended: $($SelectedList -join ', ')" -For
 # ===========================================================================
 # PHASE 2: UNATTENDED EXECUTION
 # ===========================================================================
+$WakeLockActive = Enable-UnattendedWakeLock
+if ($WakeLockActive) {
+    Write-Log "System sleep prevention enabled for unattended run (SetThreadExecutionState)." "INFO"
+}
 
 # TASK 1: WINDOWS UPDATE
 if ($Plan.WindowsUpdate) {
@@ -4003,10 +4626,38 @@ Invoke-MaintenanceTask -TaskName "Disk Cleanup" -EstTime "2-10 Minutes (+20 if W
     }
     Write-Host (" -> Running CleanMgr ({0} categories enabled; excluded: {1})..." -f $EnabledCount, $(if ($ExcludedKeys.Count -gt 0) { $ExcludedKeys -join ", " } else { "none" })) -ForegroundColor Cyan
 
-    Start-Process -FilePath "cleanmgr.exe" -ArgumentList "/SAGERUN:$StateFlag" -PassThru -Wait | Out-Null
+    $cleanTimeoutMin = 30
+    $cleanProc = Start-Process -FilePath "cleanmgr.exe" -ArgumentList "/SAGERUN:$StateFlag" -PassThru
+    $cleanSw = [System.Diagnostics.Stopwatch]::StartNew()
+    $nextHeartbeatSec = 30
+    $cleanTimedOut = $false
+
+    try {
+        while (-not $cleanProc.WaitForExit(1000)) {
+            if ($cleanSw.Elapsed.TotalMinutes -ge $cleanTimeoutMin) {
+                $cleanTimedOut = $true
+                try { $cleanProc.Kill() } catch {}
+                break
+            }
+            if ($cleanSw.Elapsed.TotalSeconds -ge $nextHeartbeatSec) {
+                Write-Host (" -> Disk Cleanup still running ({0}s elapsed)..." -f [int]$cleanSw.Elapsed.TotalSeconds) -ForegroundColor Gray
+                $nextHeartbeatSec += 30
+            }
+        }
+    } finally {
+        $cleanSw.Stop()
+        try { $cleanProc.Dispose() } catch {}
+    }
 
     $freeAfter = Get-SystemDriveFreeBytes
     $reclaimed = Format-FreeSpaceDelta -BeforeBytes $freeBefore -AfterBytes $freeAfter
+    if ($cleanTimedOut) {
+        Write-Log "CleanMgr timed out after $cleanTimeoutMin minutes and was terminated. System drive space reclaimed so far: $reclaimed" "WARNING"
+        Write-Host " -> Warning: Disk Cleanup timed out after $cleanTimeoutMin minutes (terminated). Space reclaimed so far: $reclaimed" -ForegroundColor Yellow
+        $Global:CurrentTaskStatus = "Warning"
+        return
+    }
+
     Write-Log "CleanMgr completed. System drive space reclaimed: $reclaimed" "SUCCESS"
     Write-Host " -> Disk Cleanup finished. System drive space reclaimed: $reclaimed" -ForegroundColor Green
 }
@@ -4318,7 +4969,12 @@ Invoke-MaintenanceTask -TaskName "System File Checker" -EstTime "10-30 Minutes" 
 # ===========================================================================
 # PHASE 3: WINDETOX FINAL SUMMARY REPORT (CONSOLE + LOG FILE)
 # ===========================================================================
-$host.ui.RawUI.WindowTitle = "WinDetox: Summary Report"
+if ($WakeLockActive) {
+    Disable-UnattendedWakeLock
+    $WakeLockActive = $false
+    Write-Log "System sleep prevention released." "INFO"
+}
+Set-ConsoleWindowTitle -Title "WinDetox: Summary Report"
 Write-Host "`n"
 Write-Host "==========================================================" -ForegroundColor White
 Write-Host "            WinDetox MAINTENANCE SUMMARY REPORT" -ForegroundColor White
@@ -4604,5 +5260,10 @@ catch {
     Read-Host -Prompt "Press Enter to close"
 }
 finally {
+    if ($WakeLockActive) {
+        Disable-UnattendedWakeLock
+        $WakeLockActive = $false
+    }
     Restore-ConsoleQuickEdit -State $QuickEditState
+    Exit-SingleInstanceLock -LockState $InstanceLock
 }

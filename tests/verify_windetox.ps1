@@ -30,7 +30,15 @@ Assert-True ($parseErrors.Count -eq 0) "AST parse of windetox.ps1 succeeded with
 # 2. Extract and load core helper functions from AST
 $fnDefs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
 $requiredFunctions = @(
+    "Set-ConsoleWindowTitle",
+    "Resolve-WritableLogFilePath",
+    "Enter-SingleInstanceLock",
+    "Exit-SingleInstanceLock",
     "Write-Log",
+    "Get-WingetUpgradeSnapshot",
+    "Invoke-WingetSourceRefresh",
+    "Read-IncrementalLogLines",
+    "Get-InteractiveDesktopUser",
     "Invoke-WingetDirect",
     "Get-WingetPortableModifiedPackageIds",
     "Get-VolumeCachePlan",
@@ -42,6 +50,9 @@ $requiredFunctions = @(
     "Get-WuDownloadCacheCleanupPolicy",
     "Parse-DismAnalyzeOutput",
     "Get-WslVersionState",
+    "Initialize-ConsoleNativeHelper",
+    "Enable-UnattendedWakeLock",
+    "Disable-UnattendedWakeLock",
     "Test-IsServicingRebootPending",
     "Invoke-DefenderSignatureUpdateWithTimeout",
     "Write-SystemLogHeader",
@@ -72,7 +83,7 @@ try {
     Write-SystemLogHeader
     Write-Log -Message "  Indented sub-item`r`nSecond line" -Type "INFO"
     $lines = @(Get-Content -LiteralPath $LogFile)
-    Assert-True (($lines[0] -match 'System: ') -and ($lines[0] -notmatch 'NativeVHDX')) "Write-SystemLogHeader writes clean system header without NativeVHDX"
+    Assert-True (($lines[0] -match 'System: ') -and ($lines[0] -match 'SysDriveFree: ') -and ($lines[0] -notmatch 'NativeVHDX')) "Write-SystemLogHeader writes clean system header with SysDriveFree and without NativeVHDX"
     Assert-True ($lines[1] -match '\[INFO\]   Indented sub-item \| Second line$') "Write-Log preserves 2-space sub-item indentation while flattening newlines"
 } finally {
     Remove-Item -LiteralPath $LogFile -Force -ErrorAction SilentlyContinue
@@ -191,6 +202,93 @@ Assert-True ($wgBracketDetected.Count -eq 1 -and $wgBracketDetected[0] -eq "Acme
 $wgFallbackDetected = @(Get-WingetPortableModifiedPackageIds -OutputLines @("Unable to remove Portable package as it has been modified; to override this check use --force") -PendingPackages $wgBracketPending)
 Assert-True ($wgFallbackDetected.Count -eq 1 -and $wgFallbackDetected[0] -eq "Acme.Tool") "Get-WingetPortableModifiedPackageIds falls back to sole pending package when header is missing"
 
+# 8c. Verify stability & error-handling helpers (Items A, B, C, G)
+$logProbeRoot = Join-Path $env:TEMP ("windetox_logprobe_" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $logProbeRoot -Force | Out-Null
+$blockerFile  = Join-Path $logProbeRoot "not_a_directory.dat"
+$fallbackDir  = Join-Path $logProbeRoot "fallback_logs"
+[System.IO.File]::WriteAllText($blockerFile, "blocker")
+try {
+    $resFallback = Resolve-WritableLogFilePath -PreferredDir $blockerFile -FileName "probe_fb.log" -FallbackDirs @($fallbackDir)
+    $expectedFbPath = Join-Path $fallbackDir "probe_fb.log"
+    Assert-True ($resFallback.UsedFallback -and ($resFallback.LogPath -eq $expectedFbPath) -and (Test-Path -LiteralPath $resFallback.LogPath)) "Resolve-WritableLogFilePath falls back cleanly when primary directory is unwritable/invalid"
+
+    $resDirect = Resolve-WritableLogFilePath -PreferredDir $fallbackDir -FileName "probe_direct.log" -FallbackDirs @($env:TEMP)
+    $expectedDirectPath = Join-Path $fallbackDir "probe_direct.log"
+    Assert-True ((-not $resDirect.UsedFallback) -and ($resDirect.LogPath -eq $expectedDirectPath) -and (Test-Path -LiteralPath $resDirect.LogPath)) "Resolve-WritableLogFilePath uses preferred directory when writable"
+} finally {
+    Remove-Item -LiteralPath $logProbeRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+$incFile = Join-Path $env:TEMP ("windetox_inc_test_" + [guid]::NewGuid().ToString("N") + ".txt")
+try {
+    $utf8Bom   = New-Object System.Text.UTF8Encoding($true)
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($incFile, "First line`r`nPartial", $utf8Bom)
+    [long]$incOff = 0
+    $r1 = @(Read-IncrementalLogLines -FilePath $incFile -Offset ([ref]$incOff))
+    [System.IO.File]::AppendAllText($incFile, " tail", $utf8NoBom)
+    $r2 = @(Read-IncrementalLogLines -FilePath $incFile -Offset ([ref]$incOff))
+    [System.IO.File]::AppendAllText($incFile, "`r`nSecond complete`r`nTrailingNoNl", $utf8NoBom)
+    $r3 = @(Read-IncrementalLogLines -FilePath $incFile -Offset ([ref]$incOff))
+    $r4 = @(Read-IncrementalLogLines -FilePath $incFile -Offset ([ref]$incOff) -FlushRemainder)
+    Assert-True (
+        ($r1.Count -eq 1 -and $r1[0] -eq "First line") -and
+        ($r2.Count -eq 0) -and
+        ($r3.Count -eq 2 -and $r3[0] -eq "Partial tail" -and $r3[1] -eq "Second complete") -and
+        ($r4.Count -eq 1 -and $r4[0] -eq "TrailingNoNl")
+    ) "Read-IncrementalLogLines strips UTF-8 BOM, holds partial mid-line writes until LF, and flushes remainder on exit"
+} finally {
+    Remove-Item -LiteralPath $incFile -Force -ErrorAction SilentlyContinue
+}
+
+$testMutexName = "WinDetox_VerifyLock_" + [guid]::NewGuid().ToString("N")
+$enterLockDef  = ($fnDefs | Where-Object { $_.Name -eq "Enter-SingleInstanceLock" } | Select-Object -First 1).Extent.Text
+$exitLockDef   = ($fnDefs | Where-Object { $_.Name -eq "Exit-SingleInstanceLock" } | Select-Object -First 1).Extent.Text
+$lock1 = $null
+try {
+    $lock1 = Enter-SingleInstanceLock -MutexName $testMutexName
+    Assert-True ($lock1.Acquired -and ($null -ne $lock1.Mutex)) "Enter-SingleInstanceLock acquires named mutex cleanly"
+
+    $probePs = [PowerShell]::Create().AddScript({
+        param($enterDef, $exitDef, $mName)
+        Invoke-Expression $enterDef
+        Invoke-Expression $exitDef
+        $res = Enter-SingleInstanceLock -MutexName $mName
+        $acq = $res.Acquired
+        Exit-SingleInstanceLock -LockState $res
+        return $acq
+    }).AddArgument($enterLockDef).AddArgument($exitLockDef).AddArgument($testMutexName)
+    $dupAcquired = $probePs.Invoke()
+    $probePs.Dispose()
+    Assert-True (-not [bool]$dupAcquired[0]) "Enter-SingleInstanceLock detects active duplicate lock from another thread/session"
+
+    Exit-SingleInstanceLock -LockState $lock1
+    $lock1 = $null
+
+    $probePs2 = [PowerShell]::Create().AddScript({
+        param($enterDef, $exitDef, $mName)
+        Invoke-Expression $enterDef
+        Invoke-Expression $exitDef
+        $res = Enter-SingleInstanceLock -MutexName $mName
+        $acq = $res.Acquired
+        Exit-SingleInstanceLock -LockState $res
+        return $acq
+    }).AddArgument($enterLockDef).AddArgument($exitLockDef).AddArgument($testMutexName)
+    $reAcquired = $probePs2.Invoke()
+    $probePs2.Dispose()
+    Assert-True ([bool]$reAcquired[0]) "Exit-SingleInstanceLock releases mutex so a subsequent session can acquire it"
+} finally {
+    if ($lock1) { Exit-SingleInstanceLock -LockState $lock1 }
+}
+
+try {
+    $wakeOk = Enable-UnattendedWakeLock
+    Assert-True ($wakeOk -eq $true) "Enable-UnattendedWakeLock sets Win32 SetThreadExecutionState cleanly"
+} finally {
+    Disable-UnattendedWakeLock
+}
+
 # 9. Verify script wiring, get.ps1 launcher, README.md / LICENSE / workflow invariants, zero legacy brand strings, and zero em-dashes
 $getPath   = Join-Path $repoRoot "get.ps1"
 $rawScript = [System.IO.File]::ReadAllText($scriptPath)
@@ -209,6 +307,24 @@ $simErrors = $null
 $null = [System.Management.Automation.Language.Parser]::ParseInput($simStamped, [ref]$simTokens, [ref]$simErrors)
 Assert-True (($simErrors.Count -eq 0) -and ($simStamped -match '(?m)^\$ScriptVersion\s*=\s*"v2026\.12\.14"\r?$')) "Simulated CalVer version stamp produces valid PowerShell AST with stamped version"
 
+# 9b. Verify Items A-H wiring invariants in windetox.ps1
+$rawTitleMatches = [regex]::Matches($rawScript, 'RawUI\.WindowTitle\s*=')
+Assert-True ($rawTitleMatches.Count -eq 1) "All WindowTitle updates route through Set-ConsoleWindowTitle (exactly 1 RawUI.WindowTitle assignment)"
+Assert-True ($rawScript -match 'DriveType\s*-eq\s*\[System\.IO\.DriveType\]::Network' -and $rawScript -match 'Administrator elevation was cancelled') "Startup elevation stages mapped network drives and handles UAC cancellation gracefully"
+Assert-True ($rawScript -match 'SetThreadExecutionState' -and $rawScript -match 'ES_SYSTEM_REQUIRED' -and $rawScript -notmatch 'ES_DISPLAY_REQUIRED') "Wake lock uses SetThreadExecutionState with ES_SYSTEM_REQUIRED and omits ES_DISPLAY_REQUIRED"
+Assert-True ($rawScript -match 'Enable-UnattendedWakeLock' -and $rawScript -match 'Disable-UnattendedWakeLock') "Unattended wake lock is enabled for Phase 2 and released in Phase 3 and finally"
+Assert-True ($rawScript -match '\[int\]\$TimeoutSeconds\s*=\s*180' -and $rawScript -match 'source update --disable-interactivity' -and $rawScript -match 'Invoke-WingetSourceRefresh') "Get-WingetUpgradeSnapshot has 180s timeout and Invoke-WingetScopePass wires 1x winget source update self-heal"
+Assert-True ($rawScript -match '\[int\]\$TimeoutMinutes\s*=\s*20' -and $rawScript -match 'ReadLineAsync\(\)') "Invoke-WingetDirect uses bounded 20-minute async-read timeout"
+Assert-True ($rawScript -match '\$cleanTimeoutMin\s*=\s*30' -and $rawScript -match '\$cleanProc\.WaitForExit\(1000\)') "Disk Cleanup (cleanmgr.exe) uses bounded 30-minute timeout with progress heartbeat"
+Assert-True ($rawScript -match 'Over-the-Shoulder UAC' -and $rawScript -match '0x80070520' -and $rawScript -match '0x80041316') "User-scope WinGet handles Over-the-Shoulder UAC and interactive-token COM errors gracefully"
+Assert-True ($rawScript -match '\[int\]\$TimeoutSec\s*=\s*180' -and $rawScript -match 'releases/latest/download/\$bundleName' -and $rawScript -match 'TimeoutSec 30') "Bootstrap downloads enforce HTTP timeouts and GitHub API rate-limit direct release fallback"
+Assert-True ($rawScript -match '-lt\s+2GB' -and $rawScript -match '0x80070070') "Pre-flight < 2 GB system drive free-space warning is wired before menu"
+$idxBootstrap = $rawScript.IndexOf('$BootstrapOutcome = Invoke-PrerequisiteBootstrap')
+$idxLockEnter = $rawScript.IndexOf('$InstanceLock = Enter-SingleInstanceLock')
+$idxFinally   = $rawScript.LastIndexOf('finally {')
+$idxLockExit  = $rawScript.IndexOf('Exit-SingleInstanceLock -LockState $InstanceLock', $idxFinally)
+Assert-True ($idxBootstrap -gt 0 -and $idxLockEnter -gt $idxBootstrap -and $idxLockExit -gt $idxFinally) "Single-instance mutex is acquired strictly after bootstrap/handoff and released in finally"
+
 Assert-True (-not (Test-Path -LiteralPath (Join-Path $repoRoot "readme.txt"))) "Legacy readme.txt is removed"
 Assert-True (-not (Test-Path -LiteralPath (Join-Path $repoRoot "_archive"))) "Redundant _archive folder is removed"
 Assert-True (Test-Path -LiteralPath $getPath) "get.ps1 launcher exists"
@@ -224,6 +340,7 @@ Assert-True ($getErrors.Count -eq 0) "AST parse of get.ps1 succeeded with 0 erro
 $rawGet = [System.IO.File]::ReadAllText($getPath)
 Assert-True ($rawGet -notmatch "[^\x09\x0A\x0D\x20-\x7E]") "get.ps1 is 100% pure ASCII"
 Assert-True ($rawGet -match 'Tls12' -and $rawGet -match 'SHA256SUMS\.txt' -and $rawGet -match 'Get-FileHash' -and $rawGet -match 'LOCALAPPDATA') "get.ps1 enforces TLS 1.2, SHA-256 verification, and LOCALAPPDATA staging"
+Assert-True ($rawGet -match 'Cache-Control' -and $rawGet -match 'no-cache' -and $rawGet -match '\?cb=' -and $rawGet -match '-TimeoutSec 30' -and $rawGet -match '\$maxAttempts\s*=\s*2') "get.ps1 enforces no-cache headers, cache-busting ?cb=, 30s timeout, and 2-attempt transient retry"
 
 # End-to-end simulation of irm "https://windetox.thmoje.com" | iex (GitHub Pages text/html + SHA-256 pass & tamper rejection)
 $mockStageRoot = Join-Path $env:TEMP ("windetox_get_test_" + [guid]::NewGuid().ToString("N"))
@@ -253,6 +370,8 @@ try {
 
     $serverPs = [PowerShell]::Create().AddScript({
         param($listener, $indexBytes, $sumsGood, $ps1Bytes, $sumsBad)
+        $sawCacheBust = $true
+        $sawNoCache   = $true
         # Pass 1: 3 requests (/ -> index.html, /SHA256SUMS.txt, /windetox.ps1) with valid hash
         for ($i = 0; $i -lt 3; $i++) {
             $ctx = $listener.GetContext()
@@ -261,9 +380,13 @@ try {
                 $ctx.Response.ContentType = "text/html; charset=utf-8"
                 $buf = $indexBytes
             } elseif ($p -eq "/SHA256SUMS.txt") {
+                if ($ctx.Request.Url.Query -notmatch '^\?cb=\d+$') { $sawCacheBust = $false }
+                if ($ctx.Request.Headers["Cache-Control"] -ne "no-cache") { $sawNoCache = $false }
                 $ctx.Response.ContentType = "application/octet-stream"
                 $buf = $sumsGood
             } else {
+                if ($ctx.Request.Url.Query -notmatch '^\?cb=\d+$') { $sawCacheBust = $false }
+                if ($ctx.Request.Headers["Cache-Control"] -ne "no-cache") { $sawNoCache = $false }
                 $ctx.Response.ContentType = "application/octet-stream"
                 $buf = $ps1Bytes
             }
@@ -289,6 +412,7 @@ try {
             $ctx.Response.OutputStream.Write($buf, 0, $buf.Length)
             $ctx.Response.Close()
         }
+        return [PSCustomObject]@{ SawCacheBust = $sawCacheBust; SawNoCache = $sawNoCache }
     }).AddArgument($mockListener).AddArgument($patchedGetBytes).AddArgument($validSumsBytes).AddArgument($mockPayloadBytes).AddArgument($badSumsBytes)
     $asyncHandle = $serverPs.BeginInvoke()
 
@@ -313,8 +437,9 @@ try {
     $leftoverTmp = @(Get-ChildItem -LiteralPath (Join-Path $mockStageRoot "WinDetox") -Filter "*.tmp" -ErrorAction SilentlyContinue)
     Assert-True ($tamperCaught -and (-not (Test-Path -LiteralPath $expectedStaged)) -and ($leftoverTmp.Count -eq 0) -and ($null -eq $Global:WinDetoxLauncherTestRan)) "irm | iex launcher blocks tampered payload on SHA-256 mismatch and cleans up temp file"
 
-    $null = $serverPs.EndInvoke($asyncHandle)
+    $serverTelemetry = $serverPs.EndInvoke($asyncHandle)
     $serverPs.Dispose()
+    Assert-True ($serverTelemetry -and $serverTelemetry[0].SawCacheBust -and $serverTelemetry[0].SawNoCache) "irm | iex launcher sends ?cb=<ticks> cache-buster and Cache-Control: no-cache on live HTTP requests"
 } finally {
     $env:LOCALAPPDATA = $origLocalAppData
     $mockListener.Stop()

@@ -27,11 +27,28 @@ What this launcher does:
     $tempPath   = Join-Path $installDir ("windetox_download_" + [guid]::NewGuid().ToString("N") + ".tmp")
 
     Write-Host "WinDetox: Downloading latest verified release from GitHub..." -ForegroundColor Cyan
+    $headers = @{
+        "Cache-Control" = "no-cache"
+        "Pragma"        = "no-cache"
+        "User-Agent"    = "WinDetox-Launcher"
+    }
     $oldProgress = $ProgressPreference
     try {
         $ProgressPreference = "SilentlyContinue"
-        $sumsText = Invoke-RestMethod -Uri "$baseUrl/SHA256SUMS.txt" -UseBasicParsing
-        Invoke-WebRequest -Uri "$baseUrl/windetox.ps1" -OutFile $tempPath -UseBasicParsing
+        $maxAttempts = 2
+        $sumsText = $null
+        for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            $cb = [DateTime]::UtcNow.Ticks
+            try {
+                $sumsText = Invoke-RestMethod -Uri "$baseUrl/SHA256SUMS.txt?cb=$cb" -Headers $headers -TimeoutSec 30 -UseBasicParsing
+                Invoke-WebRequest -Uri "$baseUrl/windetox.ps1?cb=$cb" -Headers $headers -TimeoutSec 30 -OutFile $tempPath -UseBasicParsing
+                break
+            } catch {
+                if ($attempt -ge $maxAttempts) { throw }
+                Write-Host "WinDetox: Transient download error ($($_.Exception.Message)). Retrying in 2 seconds..." -ForegroundColor Yellow
+                Start-Sleep -Seconds 2
+            }
+        }
 
         if ($sumsText -notmatch '(?m)^([0-9a-fA-F]{64})\s+\*?windetox\.ps1\s*$') {
             throw "Could not parse expected SHA-256 hash for windetox.ps1 from SHA256SUMS.txt."
