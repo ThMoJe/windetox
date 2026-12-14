@@ -90,7 +90,24 @@ jobs:
           New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
           New-Item -ItemType Directory -Path $outDir   -Force | Out-Null
 
-          Copy-Item -LiteralPath "windetox.ps1" -Destination (Join-Path $stageDir "windetox.ps1") -Force
+          $rawScript = [System.IO.File]::ReadAllText((Resolve-Path -LiteralPath "windetox.ps1").Path)
+          $stampPattern = '(?m)^(\$ScriptVersion\s*=\s*)"dev"(\r?)$'
+          if ($rawScript -notmatch $stampPattern) {
+              throw 'Could not find $ScriptVersion = "dev" placeholder in windetox.ps1 for CalVer stamping.'
+          }
+          $stampedScript = ([regex]$stampPattern).Replace($rawScript, ('$1"' + $tag + '"$2'), 1)
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          $stagePs1 = Join-Path $stageDir "windetox.ps1"
+          [System.IO.File]::WriteAllText($stagePs1, $stampedScript, $utf8NoBom)
+
+          $stampTokens = $null
+          $stampErrors = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseFile($stagePs1, [ref]$stampTokens, [ref]$stampErrors)
+          if ($stampErrors.Count -gt 0) {
+              throw "AST syntax validation failed after version stamping ($($stampErrors.Count) error(s))."
+          }
+          Write-Host "Stamped release windetox.ps1 with version: $tag" -ForegroundColor Green
+
           Copy-Item -LiteralPath "README.md"    -Destination (Join-Path $stageDir "README.md")    -Force
           Copy-Item -LiteralPath "LICENSE"      -Destination (Join-Path $stageDir "LICENSE")      -Force
 
@@ -100,8 +117,8 @@ jobs:
           $sumsPath = Join-Path $outDir "SHA256SUMS.txt"
 
           Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -CompressionLevel Optimal -Force
-          Copy-Item -LiteralPath "windetox.ps1" -Destination $ps1Path -Force
-          Copy-Item -LiteralPath "get.ps1"      -Destination $getPath -Force
+          Copy-Item -LiteralPath $stagePs1 -Destination $ps1Path -Force
+          Copy-Item -LiteralPath "get.ps1" -Destination $getPath -Force
 
           $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
           $ps1Hash = (Get-FileHash -LiteralPath $ps1Path -Algorithm SHA256).Hash.ToLowerInvariant()

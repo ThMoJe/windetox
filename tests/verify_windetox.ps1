@@ -201,6 +201,13 @@ Assert-True ($rawScript -match '\[ConsoleKey\]::S' -and $rawScript -match 'press
 Assert-True ($rawScript -match 'Deferred SFC /scannow because DISM reported component store state') "Task 6C auto-defers SFC when DISM reported Repairable/NonRepairable"
 Assert-True ($rawScript -match 'Get-WingetPortableModifiedPackageIds' -and $rawScript -match '--exact --scope \$Scope --include-unknown --silent --disable-interactivity --accept-source-agreements --accept-package-agreements --force' -and $rawScript -notmatch '--ignore-security-hash') "Invoke-WingetScopePass retries modified portable packages individually with --force without --ignore-security-hash"
 Assert-True ($rawScript -match 'IsNullOrWhiteSpace\(\$PSCommandPath\)' -and $rawScript -match 'SHA256SUMS\.txt') "windetox.ps1 includes in-memory (irm | iex) SHA-256 self-staging fallback"
+$stampPattern = '(?m)^(\$ScriptVersion\s*=\s*)"dev"(\r?)$'
+Assert-True ($rawScript -match $stampPattern) 'windetox.ps1 contains $ScriptVersion = "dev" placeholder for CI CalVer stamping'
+$simStamped = ([regex]$stampPattern).Replace($rawScript, '$1"v2026.12.14"$2', 1)
+$simTokens = $null
+$simErrors = $null
+$null = [System.Management.Automation.Language.Parser]::ParseInput($simStamped, [ref]$simTokens, [ref]$simErrors)
+Assert-True (($simErrors.Count -eq 0) -and ($simStamped -match '(?m)^\$ScriptVersion\s*=\s*"v2026\.12\.14"\r?$')) "Simulated CalVer version stamp produces valid PowerShell AST with stamped version"
 
 Assert-True (-not (Test-Path -LiteralPath (Join-Path $repoRoot "readme.txt"))) "Legacy readme.txt is removed"
 Assert-True (-not (Test-Path -LiteralPath (Join-Path $repoRoot "_archive"))) "Redundant _archive folder is removed"
@@ -327,6 +334,7 @@ Assert-True ($rawLicense -notmatch "[^\x09\x0A\x0D\x20-\x7E]" -and $rawLicense -
 $rawWorkflow = [System.IO.File]::ReadAllText($workflowPath)
 Assert-True ($rawWorkflow -match 'yyyy\.MM\.dd' -and $rawWorkflow -match 'windetox\.zip' -and $rawWorkflow -match 'gh release create') "release.yml builds CalVer (vYYYY.MM.DD) windetox.zip GitHub Release"
 Assert-True ($rawWorkflow -match 'get\.ps1' -and $rawWorkflow -match 'windetox\.thmoje\.com' -and $rawWorkflow -match 'deploy-pages') "release.yml publishes get.ps1/windetox.ps1 assets and deploys windetox.thmoje.com GitHub Pages"
+Assert-True ($rawWorkflow -match 'ScriptVersion' -and $rawWorkflow -match 'Stamped release windetox\.ps1') "release.yml stamps CalVer tag into release windetox.ps1 before packaging and hashing"
 
 $retiredToken = ('wu' + 'mshow')
 foreach ($checkFile in @("windetox.ps1", "get.ps1", "README.md", "LICENSE", ".gitignore", ".github\workflows\release.yml", "tests\verify_windetox.ps1", "AGENTS.md", "Backlog.md")) {

@@ -34,6 +34,9 @@ param (
     [string]$SimulateMissingPrereqs = "None"
 )
 
+# Build-time version stamp (replaced with CalVer tag e.g. "v2026.12.14" by GitHub Actions release.yml)
+$ScriptVersion = "dev"
+
 # ---------------------------------------------------------------------------
 # WINDETOX IN-MEMORY (irm ... | iex) SELF-STAGING FALLBACK
 # ---------------------------------------------------------------------------
@@ -3061,18 +3064,21 @@ if ((-not $SkipBootstrap) -and (-not $SkipPwshHandoff) -and ($PSVersionTable.PSE
 
 $PsRuntimeLabel = "PowerShell $($PSVersionTable.PSVersion) ($($PSVersionTable.PSEdition))"
 $PsRuntimeColor = if ($PSVersionTable.PSEdition -eq "Core") { "Green" } else { "Yellow" }
-try { $host.ui.RawUI.WindowTitle = "WinDetox ($PsRuntimeLabel)" } catch {}
+$VersionBadge   = if ($ScriptVersion -and $ScriptVersion -ne "dev") { " $ScriptVersion" } else { " (dev)" }
+$BannerTitle    = "   WinDetox$VersionBadge - Update & Maintenance Script for Windows 11"
+$BannerBorder   = "=" * ([Math]::Max(58, $BannerTitle.Length + 3))
+try { $host.ui.RawUI.WindowTitle = "WinDetox$VersionBadge ($PsRuntimeLabel)" } catch {}
 
 Clear-Host
-Write-Host "==========================================================" -ForegroundColor Cyan
-Write-Host "   WinDetox - Update & Maintenance Script for Windows 11" -ForegroundColor White
+Write-Host $BannerBorder -ForegroundColor Cyan
+Write-Host $BannerTitle -ForegroundColor White
 Write-Host "   OS + Drivers + Defender + Store + Office 365 + WinGet" -ForegroundColor Gray
 Write-Host "   $PsRuntimeLabel" -ForegroundColor $PsRuntimeColor
-Write-Host "==========================================================" -ForegroundColor Cyan
+Write-Host $BannerBorder -ForegroundColor Cyan
 if ([string]::IsNullOrWhiteSpace($LogFilePath)) {
-    Write-Log "WinDetox started." "INFO"
+    Write-Log "WinDetox$VersionBadge started." "INFO"
 } else {
-    Write-Log "WinDetox resumed in $($PSVersionTable.PSEdition) $($PSVersionTable.PSVersion) after prerequisite bootstrap." "INFO"
+    Write-Log "WinDetox$VersionBadge resumed in $($PSVersionTable.PSEdition) $($PSVersionTable.PSVersion) after prerequisite bootstrap." "INFO"
 }
 
 # Prerequisite check & guided installer for missing Winget / PowerShell 7
