@@ -58,8 +58,10 @@ $requiredFunctions = @(
     "Disable-UnattendedWakeLock",
     "Test-IsServicingRebootPending",
     "Resolve-DefenderMpCmdRunPath",
+    "Get-DefenderStatusSafe",
     "Invoke-DefenderSignatureUpdateWithTimeout",
     "Invoke-DefenderQuickScanWithTimeout",
+    "Get-LocalizedYesChar",
     "Write-SystemLogHeader",
     "Read-CbsSfcProgressChunk",
     "Get-SfcSpeedAssessment",
@@ -195,22 +197,28 @@ New-Item -ItemType Directory -Path $sweepDir -Force | Out-Null
 New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
 $oldFile  = Join-Path $sweepDir "old.tmp"
 $protFile = Join-Path $sweepDir "windetox_keep.tmp"
+$protPs1  = Join-Path $sweepDir "windetox.ps1"
+$protLog  = Join-Path $sweepDir "TESTPC_WinDetox_Log_20261201-1000.txt"
 $lockFile = Join-Path $sweepDir "locked.tmp"
 $targFile = Join-Path $targetDir "inside_junction.txt"
 $juncDir  = Join-Path $sweepDir "junction_link"
 [System.IO.File]::WriteAllBytes($oldFile,  (New-Object byte[] 1024))
 [System.IO.File]::WriteAllBytes($protFile, (New-Object byte[] 512))
+[System.IO.File]::WriteAllBytes($protPs1,  (New-Object byte[] 512))
+[System.IO.File]::WriteAllBytes($protLog,  (New-Object byte[] 512))
 [System.IO.File]::WriteAllBytes($lockFile, (New-Object byte[] 512))
 [System.IO.File]::WriteAllText($targFile, "do not delete")
 (Get-Item -LiteralPath $oldFile).LastWriteTime  = (Get-Date).AddHours(-48)
 (Get-Item -LiteralPath $protFile).LastWriteTime = (Get-Date).AddHours(-48)
+(Get-Item -LiteralPath $protPs1).LastWriteTime  = (Get-Date).AddHours(-48)
+(Get-Item -LiteralPath $protLog).LastWriteTime  = (Get-Date).AddHours(-48)
 (Get-Item -LiteralPath $lockFile).LastWriteTime = (Get-Date).AddHours(-48)
 cmd.exe /c "mklink /J `"$juncDir`" `"$targetDir`"" | Out-Null
 
 $lockHandle = [System.IO.File]::Open($lockFile, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
 try {
     $swRes = Invoke-SafeFolderSweep -Path $sweepDir -OlderThan $cutoff
-    Assert-True ((-not (Test-Path -LiteralPath $oldFile)) -and (Test-Path -LiteralPath $protFile) -and (Test-Path -LiteralPath $lockFile) -and (Test-Path -LiteralPath $targFile) -and ($swRes.SkippedReparse -ge 1)) "Invoke-SafeFolderSweep deletes >24h file, protects windetox_*, skips locked file, and skips NTFS junction"
+    Assert-True ((-not (Test-Path -LiteralPath $oldFile)) -and (Test-Path -LiteralPath $protFile) -and (Test-Path -LiteralPath $protPs1) -and (Test-Path -LiteralPath $protLog) -and (Test-Path -LiteralPath $lockFile) -and (Test-Path -LiteralPath $targFile) -and ($swRes.SkippedReparse -ge 1)) "Invoke-SafeFolderSweep deletes >24h file, protects windetox.ps1 / *_WinDetox_Log_* / windetox_*, skips locked file, and skips NTFS junction"
 } finally {
     $lockHandle.Dispose()
     cmd.exe /c "rmdir `"$juncDir`"" 2>$null | Out-Null
@@ -544,12 +552,23 @@ try {
 # Feature #12: WSL2 Lxss Extended-Path Normalizer, Appliance Tagging, & diskpart Script Builder
 $wslDocker = ConvertTo-WslDistroRecord -DistroGuid "{1}" -DistroName "docker-desktop" -RawBasePath "\\?\C:\Users\ThMJ\AppData\Local\Docker\wsl\main" -Version 2
 $wslUbuntu = ConvertTo-WslDistroRecord -DistroGuid "{2}" -DistroName "Ubuntu-24.04" -RawBasePath "C:\Users\ThMJ\AppData\Local\wsl\{2}" -Flags 8 -Version 1
+$wslOtherUser = ConvertTo-WslDistroRecord -DistroGuid "{3}" -DistroName "Debian" -RawBasePath "%LOCALAPPDATA%\Packages\Debian\LocalState" -Version 2 -OwnerProfilePath "C:\Users\Alice"
 Assert-True (
     ($wslDocker.BasePath -eq "C:\Users\ThMJ\AppData\Local\Docker\wsl\main") -and
     ($wslDocker.VhdxPath -eq "C:\Users\ThMJ\AppData\Local\Docker\wsl\main\ext4.vhdx") -and
     $wslDocker.IsAppliance -and $wslDocker.IsWsl2 -and
-    (-not $wslUbuntu.IsAppliance) -and $wslUbuntu.IsWsl2
-) "ConvertTo-WslDistroRecord strips \\?\ prefix, resolves ext4.vhdx, and tags container-appliance distros"
+    (-not $wslUbuntu.IsAppliance) -and $wslUbuntu.IsWsl2 -and
+    ($wslOtherUser.VhdxPath -eq "C:\Users\Alice\AppData\Local\Packages\Debian\LocalState\ext4.vhdx")
+) "ConvertTo-WslDistroRecord strips \\?\ prefix, resolves ext4.vhdx, tags appliance distros, and expands secondary-user %LOCALAPPDATA%"
+
+# 8e. Verify BL-23 stability helpers (Get-LocalizedYesChar, UTF-8 Write-Log)
+Assert-True (
+    ((Get-LocalizedYesChar -TwoLetterIso "en") -eq "Y") -and
+    ((Get-LocalizedYesChar -TwoLetterIso "da") -eq "J") -and
+    ((Get-LocalizedYesChar -TwoLetterIso "de") -eq "J") -and
+    ((Get-LocalizedYesChar -TwoLetterIso "fr") -eq "O") -and
+    ((Get-LocalizedYesChar -TwoLetterIso "es") -eq "S")
+) "Get-LocalizedYesChar maps Windows UI locales (en/da/de/fr/es) to chkdsk confirmation keys"
 
 $wslArgsGuid = Format-WslExecArguments -DistroGuid "{3a1cd560-5abd-48da-9189-7c39fffeca2e}" -DistroName "Ubuntu-24.04" -PosixCommand "echo ok"
 $wslArgsName = Format-WslExecArguments -DistroGuid "" -DistroName "Ubuntu-24.04" -PosixCommand "echo ok"
@@ -610,6 +629,17 @@ $idxLockEnter = $rawScript.IndexOf('$InstanceLock = Enter-SingleInstanceLock')
 $idxFinally   = $rawScript.LastIndexOf('finally {')
 $idxLockExit  = $rawScript.IndexOf('Exit-SingleInstanceLock -LockState $InstanceLock', $idxFinally)
 Assert-True ($idxBootstrap -gt 0 -and $idxLockEnter -gt $idxBootstrap -and $idxLockExit -gt $idxFinally) "Single-instance mutex is acquired strictly after bootstrap/handoff and released in finally"
+
+# 9c. Verify BL-23 hardening wiring invariants (Findings #1-#9)
+Assert-True ($rawScript -match 'AppendAllText\(\$LogFile' -and $rawScript -match '\$script:WinDetoxUtf8NoBom') "Write-Log writes explicit UTF-8 without BOM across PS 5.1 and PS 7"
+Assert-True ($rawScript -match '\$taskWakeLockAcquired\s*=\s*Enable-UnattendedWakeLock') "Invoke-MaintenanceTask holds a scoped wake lock for Phase 4 repairs"
+$idxWmiTask = $rawScript.IndexOf('Invoke-MaintenanceTask -TaskName "WMI & Core Services Check"')
+$idxDevTask = $rawScript.IndexOf('Invoke-MaintenanceTask -TaskName "Device Manager Error Check"')
+Assert-True ($idxWmiTask -gt 0 -and $idxDevTask -gt $idxWmiTask) "WMI & Core Services Check executes before Device Manager Error Check in System Health"
+Assert-True ($rawScript -match 'Device Manager CIM query \(Win32_PnpEntity\) failed' -and $rawScript -match 'Get-DefenderStatusSafe' -and $rawScript -match '\$BeforeAppx\.Count -gt 0 -and \$AfterAppx\.Count -gt 0') "WMI/Device Manager degradation, shared Defender CIM status helper, and Store empty-snapshot diff guard are wired"
+Assert-True ($rawScript -match '\$wslUpdTimeoutSec\s*=\s*600' -and $rawScript -match '\$dismCleanTimedOut' -and $rawScript -match '\$scanTimedOut' -and $rawScript -match 'PowerShell/releases/latest') "Bounded timeouts for WSL/DISM/PS7 Winget bootstrap and GitHub redirect fallback for PS7 MSI are wired"
+Assert-True ($rawScript -match '\$registeredTask\.Stop\(0\)' -and $rawScript -match '\$dpStarted -and \(-not \$dpCleanComplete\)') "finally blocks stop user-scope WinGet tasks and detach interrupted WSL2 VHDXs"
+Assert-True ($rawScript -match 'Interactive checklist unavailable in this terminal host' -and $rawScript -match 'Get-LocalizedYesChar' -and $rawScript -match 'BootExecute') "Show-MaintenanceMenu Read-Host fallback and locale-safe BootExecute chkdsk verification are wired"
 
 Assert-True (-not (Test-Path -LiteralPath (Join-Path $repoRoot "readme.txt"))) "Legacy readme.txt is removed"
 Assert-True (-not (Test-Path -LiteralPath (Join-Path $repoRoot "_archive"))) "Redundant _archive folder is removed"
