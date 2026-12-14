@@ -151,7 +151,7 @@ WinDetox asks all questions up front in an interactive terminal checklist (TUI),
   Running `winget upgrade --all` only as Administrator causes many per-user and portable installers to fail or refuse elevation. WinDetox splits WinGet into two clean passes:
   1. **Machine-scope apps (`--scope machine`)** running elevated as Administrator.
   2. **User-scope and portable apps (`--scope user`)** running non-elevated under your standard interactive user token via the Windows Task Scheduler COM API, streaming output live to the console and cleaning up its temporary task entry automatically.
-  Both passes compare pending package snapshots before and after to log exact version transitions.
+  Both passes compare pending package snapshots before and after to log exact version transitions, and automatically retry individual modified portable packages (such as self-updating CLI tools blocked by WinGet's portable-modification check) with `--force` while keeping installer hash verification intact.
 
 * **Disk Cleanup (`cleanmgr.exe`):**
   Runs Windows Disk Cleanup across standard system cache categories, with explicit sub-toggles for **Recycle Bin** and **Previous Windows Installations (`Windows.old`)**. Forces the deprecated `DownloadsFolder` registry flag to `0` so your Downloads folder is never touched, and logs system drive space freed.

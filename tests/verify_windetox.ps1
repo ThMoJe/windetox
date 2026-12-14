@@ -31,6 +31,8 @@ Assert-True ($parseErrors.Count -eq 0) "AST parse of windetox.ps1 succeeded with
 $fnDefs = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
 $requiredFunctions = @(
     "Write-Log",
+    "Invoke-WingetDirect",
+    "Get-WingetPortableModifiedPackageIds",
     "Get-VolumeCachePlan",
     "Get-SystemDriveFreeBytes",
     "Format-ByteSize",
@@ -144,6 +146,51 @@ try {
     Remove-Item -LiteralPath $mockCbs -Force -ErrorAction SilentlyContinue
 }
 
+# 8b. Verify WinGet modified portable package detection & targeted --force retry wiring
+$wgPendingSample = @(
+    [PSCustomObject]@{ Name = "Antigravity 2.39.0"; Id = "Google.Antigravity"; Version = "2.39.0"; Available = "2.40.0"; Source = "winget" },
+    [PSCustomObject]@{ Name = "Antigravity CLI"; Id = "Google.AntigravityCLI"; Version = "1.5.25"; Available = "1.5.27"; Source = "winget" },
+    [PSCustomObject]@{ Name = "Opera Stable 142.0.6098.9"; Id = "Opera.Opera"; Version = "142.0.6098.9"; Available = "142.0.6098.32"; Source = "winget" }
+)
+$wgBatchLines = @(
+    "(1/3) Found Antigravity [Google.Antigravity] Version 2.40.0",
+    "Successfully verified installer hash",
+    "Starting package install...",
+    "Successfully installed",
+    "(2/3) Found Antigravity CLI [Google.AntigravityCLI] Version 1.5.27",
+    "Downloading https://storage.googleapis.com/antigravity-public/antigravity-cli/cli_windows_arm64.exe",
+    "Successfully verified installer hash",
+    "Starting package install...",
+    "Unable to remove Portable package as it has been modified; to override this check use --force",
+    "(3/3) Found Opera Stable [Opera.Opera] Version 142.0.6098.32",
+    "Successfully installed"
+)
+$wgDetected = @(Get-WingetPortableModifiedPackageIds -OutputLines $wgBatchLines -PendingPackages $wgPendingSample)
+Assert-True ($wgDetected.Count -eq 1 -and $wgDetected[0] -eq "Google.AntigravityCLI") "Get-WingetPortableModifiedPackageIds detects only Google.AntigravityCLI from multi-package batch output"
+
+$wgNonPortableLines = @(
+    "(1/2) Found Antigravity [Google.Antigravity] Version 2.40.0",
+    "Installer hash does not match; this cannot be overridden when running as admin",
+    "(2/2) Found Antigravity CLI [Google.AntigravityCLI] Version 1.5.27",
+    "Portable package has been modified; proceeding due to --force",
+    "Successfully installed"
+)
+$wgNone = @(Get-WingetPortableModifiedPackageIds -OutputLines $wgNonPortableLines -PendingPackages $wgPendingSample)
+Assert-True ($wgNone.Count -eq 0) "Get-WingetPortableModifiedPackageIds ignores hash mismatches and '--force' proceeding notices"
+
+$wgBracketPending = @(
+    [PSCustomObject]@{ Name = "Tool [x64]"; Id = "Acme.Tool"; Version = "1.0"; Available = "2.0"; Source = "winget" }
+)
+$wgBracketLines = @(
+    "(1/1) Found Tool [x64] [Acme.Tool] Version 2.0 [Portable]",
+    "Unable to remove Portable package as it has been modified; to override this check use --force"
+)
+$wgBracketDetected = @(Get-WingetPortableModifiedPackageIds -OutputLines $wgBracketLines -PendingPackages $wgBracketPending)
+Assert-True ($wgBracketDetected.Count -eq 1 -and $wgBracketDetected[0] -eq "Acme.Tool") "Get-WingetPortableModifiedPackageIds resolves package ID even with extra brackets in name/version"
+
+$wgFallbackDetected = @(Get-WingetPortableModifiedPackageIds -OutputLines @("Unable to remove Portable package as it has been modified; to override this check use --force") -PendingPackages $wgBracketPending)
+Assert-True ($wgFallbackDetected.Count -eq 1 -and $wgFallbackDetected[0] -eq "Acme.Tool") "Get-WingetPortableModifiedPackageIds falls back to sole pending package when header is missing"
+
 # 9. Verify script wiring, get.ps1 launcher, README.md / LICENSE / workflow invariants, zero legacy brand strings, and zero em-dashes
 $getPath   = Join-Path $repoRoot "get.ps1"
 $rawScript = [System.IO.File]::ReadAllText($scriptPath)
@@ -152,6 +199,7 @@ Assert-True ($rawScript -notmatch 'NativeVHDX|Test-IsNativeVhdxBoot|Test-IsFeatu
 Assert-True ($rawScript -match 'Invoke-DefenderSignatureUpdateWithTimeout -TimeoutSeconds 90' -and $rawScript -match 'KB2267602') "Task 1B wires 90s Defender timeout and KB2267602 fast-skip"
 Assert-True ($rawScript -match '\[ConsoleKey\]::S' -and $rawScript -match 'press \[N\] \(uncheck all\)') "SFC non-blocking [S] skip and [N] fast re-run tip wired cleanly"
 Assert-True ($rawScript -match 'Deferred SFC /scannow because DISM reported component store state') "Task 6C auto-defers SFC when DISM reported Repairable/NonRepairable"
+Assert-True ($rawScript -match 'Get-WingetPortableModifiedPackageIds' -and $rawScript -match '--exact --scope \$Scope --include-unknown --silent --disable-interactivity --accept-source-agreements --accept-package-agreements --force' -and $rawScript -notmatch '--ignore-security-hash') "Invoke-WingetScopePass retries modified portable packages individually with --force without --ignore-security-hash"
 Assert-True ($rawScript -match 'IsNullOrWhiteSpace\(\$PSCommandPath\)' -and $rawScript -match 'SHA256SUMS\.txt') "windetox.ps1 includes in-memory (irm | iex) SHA-256 self-staging fallback"
 
 Assert-True (-not (Test-Path -LiteralPath (Join-Path $repoRoot "readme.txt"))) "Legacy readme.txt is removed"

@@ -476,6 +476,127 @@ function Invoke-WingetAsStandardUser {
     }
 }
 
+function Invoke-WingetDirect {
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]$WingetPath,
+        [Parameter(Mandatory = $true)]
+        [string]$WingetArgs
+    )
+
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $WingetPath
+    $psi.Arguments = $WingetArgs
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    $proc.Start() | Out-Null
+
+    $stderrTask = $proc.StandardError.ReadToEndAsync()
+    $lines = New-Object System.Collections.Generic.List[string]
+    $exitCode = -1
+
+    try {
+        while ($null -ne ($rawLine = $proc.StandardOutput.ReadLine())) {
+            $line = ($rawLine -split "`r")[-1]
+            $line = [regex]::Replace($line, "\x1B\[[0-9;]*[A-Za-z]", "").TrimEnd()
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            if ($line -match '^\s*[-\\|/]\s*$') { continue }
+            Write-Host "  $line" -ForegroundColor Gray
+            $lines.Add($line) | Out-Null
+        }
+        $proc.WaitForExit()
+        $stderrText = $stderrTask.GetAwaiter().GetResult()
+        if (-not [string]::IsNullOrWhiteSpace($stderrText)) {
+            foreach ($eLine in ($stderrText -split "`r?`n")) {
+                if (-not [string]::IsNullOrWhiteSpace($eLine)) {
+                    $cleanErr = "[STDERR] " + $eLine.Trim()
+                    Write-Host "  $cleanErr" -ForegroundColor DarkYellow
+                    $lines.Add($cleanErr) | Out-Null
+                }
+            }
+        }
+        $exitCode = [int]$proc.ExitCode
+    } finally {
+        $proc.Dispose()
+    }
+
+    return [PSCustomObject]@{
+        ExitCode = $exitCode
+        Lines    = @($lines)
+    }
+}
+
+function Get-WingetPortableModifiedPackageIds {
+    param (
+        [string[]]$OutputLines,
+        [object[]]$PendingPackages = @()
+    )
+
+    $knownIdMap = @{}
+    foreach ($pkg in @($PendingPackages)) {
+        if ($pkg -and $pkg.Id) {
+            $knownIdMap[$pkg.Id.ToLowerInvariant()] = [string]$pkg.Id
+        }
+    }
+
+    $matchedIds = New-Object System.Collections.Generic.List[string]
+    $seenIds    = @{}
+    $currentId  = $null
+
+    foreach ($rawLine in @($OutputLines)) {
+        if ([string]::IsNullOrWhiteSpace($rawLine)) { continue }
+        $line = $rawLine.Trim()
+
+        $bracketMatches = [regex]::Matches($line, '\[([^\[\]\s]+)\]')
+        if ($bracketMatches.Count -gt 0) {
+            $matchedKnown = $null
+            foreach ($bm in $bracketMatches) {
+                $candidateKey = $bm.Groups[1].Value.ToLowerInvariant()
+                if ($knownIdMap.ContainsKey($candidateKey)) {
+                    $matchedKnown = $knownIdMap[$candidateKey]
+                }
+            }
+            if ($matchedKnown) {
+                $currentId = $matchedKnown
+            } elseif ($knownIdMap.Count -eq 0 -and $line -match '^(?:\(\d+/\d+\)\s+)?Found\s+') {
+                $currentId = $bracketMatches[$bracketMatches.Count - 1].Groups[1].Value
+            } elseif ($line -match '^\(\d+/\d+\)\s+') {
+                $currentId = $null
+            }
+        } elseif ($line -match '^\(\d+/\d+\)\s+') {
+            $currentId = $null
+        }
+
+        $isPortableModified = (
+            ($line -match '(?i)Unable to remove Portable package as it has been modified') -or
+            (($line -match '(?i)\bPortable\b') -and ($line -match '(?i)\bmodifi') -and ($line -match '--force') -and ($line -notmatch '(?i)proceeding due to --force'))
+        )
+
+        if ($isPortableModified) {
+            $targetId = $currentId
+            if (-not $targetId -and @($PendingPackages).Count -eq 1 -and $PendingPackages[0].Id) {
+                $targetId = [string]$PendingPackages[0].Id
+            }
+            if ($targetId) {
+                $targetKey = $targetId.ToLowerInvariant()
+                if (-not $seenIds.ContainsKey($targetKey)) {
+                    $seenIds[$targetKey] = $true
+                    $matchedIds.Add($targetId) | Out-Null
+                }
+            }
+        }
+    }
+
+    return @($matchedIds)
+}
+
 function Invoke-WingetScopePass {
     param (
         [Parameter(Mandatory = $true)]
@@ -537,11 +658,11 @@ function Invoke-WingetScopePass {
 
         if ($RunAsStandardUser) {
             $runResult = Invoke-WingetAsStandardUser -WingetPath $wingetExe -WingetArgs $WingetArgs
-            $ExitCode = [int]$runResult.ExitCode
         } else {
-            $WingetProc = Start-Process -FilePath $wingetExe -ArgumentList $WingetArgs -NoNewWindow -Wait -PassThru
-            $ExitCode = [int]$WingetProc.ExitCode
+            $runResult = Invoke-WingetDirect -WingetPath $wingetExe -WingetArgs $WingetArgs
         }
+        $ExitCode = [int]$runResult.ExitCode
+        $RunOutputLines = @($runResult.Lines)
 
         $ExitCodeHex = "0x$($ExitCode.ToString('X8'))"
         Write-Log "Winget upgrade ($Scope / $contextLabel) completed with exit code $ExitCode ($ExitCodeHex)." "INFO"
@@ -566,14 +687,94 @@ function Invoke-WingetScopePass {
             }
         }
 
-        foreach ($pkg in $Upgraded) {
-            Write-Log ("  Upgraded ($Scope): {0} ({1}) {2} -> {3}" -f $pkg.Name, $pkg.Id, $pkg.Version, $pkg.Available) "SUCCESS"
-        }
-        foreach ($pkg in $StillPending) {
-            Write-Log ("  Not upgraded / still pending ($Scope): {0} ({1}) {2} -> {3}" -f $pkg.Name, $pkg.Id, $pkg.Version, $pkg.Available) "WARNING"
+        $RebootRequired = ($RebootRequiredCodes -contains $ExitCode)
+        $ForceRetriedIds = @{}
+        $ForceRecoveredCount = 0
+
+        # Targeted --force retry ONLY for packages blocked by WinGet's modified portable package check
+        $portableModifiedIds = @(Get-WingetPortableModifiedPackageIds -OutputLines $RunOutputLines -PendingPackages $PendingBefore)
+        $ForceRetryPackages = @()
+        if ($portableModifiedIds.Count -gt 0 -and $StillPending.Count -gt 0) {
+            $modIdSet = @{}
+            foreach ($mid in $portableModifiedIds) { $modIdSet[$mid.ToLowerInvariant()] = $true }
+            foreach ($pkg in $StillPending) {
+                if ($modIdSet.ContainsKey($pkg.Id.ToLowerInvariant())) {
+                    $ForceRetryPackages += $pkg
+                }
+            }
         }
 
-        if ($RebootRequiredCodes -contains $ExitCode) {
+        if ($ForceRetryPackages.Count -gt 0) {
+            Write-Log "Detected $($ForceRetryPackages.Count) modified portable package(s) blocked by WinGet safety check ($Scope scope); retrying individually with --force..." "INFO"
+            Write-Host " -> Detected $($ForceRetryPackages.Count) modified portable package(s); retrying individually with --force..." -ForegroundColor Cyan
+
+            $AllRetriesClean = $true
+            $LastRetryExitCode = 0
+
+            foreach ($pkg in $ForceRetryPackages) {
+                $ForceRetriedIds[$pkg.Id.ToLowerInvariant()] = $true
+                $retryArgs = "upgrade --id `"$($pkg.Id)`" --exact --scope $Scope --include-unknown --silent --disable-interactivity --accept-source-agreements --accept-package-agreements --force"
+                Write-Log "Retrying modified portable package ($Scope / $contextLabel): winget $retryArgs" "INFO"
+                Write-Host " -> Retrying $($pkg.Name) [$($pkg.Id)] with --force..." -ForegroundColor Cyan
+
+                if ($RunAsStandardUser) {
+                    $retryResult = Invoke-WingetAsStandardUser -WingetPath $wingetExe -WingetArgs $retryArgs
+                } else {
+                    $retryResult = Invoke-WingetDirect -WingetPath $wingetExe -WingetArgs $retryArgs
+                }
+
+                $retryExit = [int]$retryResult.ExitCode
+                $retryHex = "0x$($retryExit.ToString('X8'))"
+                Write-Log "Winget --force retry for $($pkg.Id) ($Scope) completed with exit code $retryExit ($retryHex)." "INFO"
+
+                if ($RebootRequiredCodes -contains $retryExit) {
+                    $RebootRequired = $true
+                } elseif ($retryExit -ne 0 -and ($NoUpgradeCodes -notcontains $retryExit)) {
+                    $AllRetriesClean = $false
+                    $LastRetryExitCode = $retryExit
+                }
+            }
+
+            # Re-snapshot pending upgrades after targeted --force retries
+            $AfterSnapshot = Get-WingetUpgradeSnapshot -WingetPath $wingetExe -Scope $Scope
+            $PendingAfter = @($AfterSnapshot.Packages)
+
+            $AfterMap = @{}
+            foreach ($pkg in $PendingAfter) {
+                $AfterMap[$pkg.Id.ToLowerInvariant()] = $pkg
+            }
+
+            $Upgraded = @()
+            $StillPending = @()
+            foreach ($pkg in $PendingBefore) {
+                $key = $pkg.Id.ToLowerInvariant()
+                if (-not $AfterMap.ContainsKey($key) -or $AfterMap[$key].Version -ne $pkg.Version) {
+                    $Upgraded += $pkg
+                    if ($ForceRetriedIds.ContainsKey($key)) { $ForceRecoveredCount++ }
+                } else {
+                    $StillPending += $pkg
+                }
+            }
+
+            if (-not $RebootRequired -and $StillPending.Count -eq 0 -and $AllRetriesClean) {
+                $ExitCode = 0
+                $ExitCodeHex = "0x00000000"
+            } elseif (-not $AllRetriesClean -and ($ExitCode -eq 0 -or ($NoUpgradeCodes -contains $ExitCode))) {
+                $ExitCode = $LastRetryExitCode
+                $ExitCodeHex = "0x$($ExitCode.ToString('X8'))"
+            }
+        }
+
+        foreach ($pkg in $Upgraded) {
+            $forceNote = if ($ForceRetriedIds.ContainsKey($pkg.Id.ToLowerInvariant())) { " [retried with --force]" } else { "" }
+            Write-Log ("  Upgraded ($Scope): {0} ({1}) {2} -> {3}{4}" -f $pkg.Name, $pkg.Id, $pkg.Version, $pkg.Available, $forceNote) "SUCCESS"
+        }
+        foreach ($pkg in $StillPending) {
+            $forceNote = if ($ForceRetriedIds.ContainsKey($pkg.Id.ToLowerInvariant())) { " [--force retry also failed]" } else { "" }
+            Write-Log ("  Not upgraded / still pending ($Scope): {0} ({1}) {2} -> {3}{4}" -f $pkg.Name, $pkg.Id, $pkg.Version, $pkg.Available, $forceNote) "WARNING"
+        }
+
+        if ($RebootRequired) {
             Write-Log "Winget ($Scope) reported that a reboot is required to complete one or more upgrades ($ExitCodeHex)." "WARNING"
             Write-Host " -> Upgraded $($Upgraded.Count)/$($PendingBefore.Count) $Scope app(s). Reboot required to finish installation." -ForegroundColor Yellow
             $Global:RebootReasons += "Winget ($Scope) app upgrade requires a reboot"
@@ -583,7 +784,8 @@ function Invoke-WingetScopePass {
 
         $IsCleanCode = ($ExitCode -eq 0) -or ($NoUpgradeCodes -contains $ExitCode)
         if ($IsCleanCode -and $StillPending.Count -eq 0) {
-            Write-Host " -> Successfully upgraded $($Upgraded.Count) $Scope-scope app(s)." -ForegroundColor Green
+            $retrySummary = if ($ForceRecoveredCount -gt 0) { " ($ForceRecoveredCount retried with --force)" } else { "" }
+            Write-Host " -> Successfully upgraded $($Upgraded.Count) $Scope-scope app(s)$retrySummary." -ForegroundColor Green
             return
         }
 
