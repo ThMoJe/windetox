@@ -138,7 +138,7 @@ Sub-options and `GROUP: Advanced` start collapsed (`+`) so the entire 22-row sta
 - [x] GROUP: Updates
       [x] Pre-Run System Restore Point (24h throttle; skips if protection off)
       [x] Windows Time Sync & Uptime Check (w32tm resync + Fast Startup check)
-    + [x] Windows Update (& Other Microsoft Products) [+Drivers]
+    + [x] Windows Update (& Other Microsoft Products) [+Drivers, +Latest]
       [x] Microsoft Defender Definitions
       [x] Microsoft Store Updates
       [x] Office 365 Updates
@@ -170,7 +170,7 @@ Sub-options and `GROUP: Advanced` start collapsed (`+`) so the entire 22-row sta
   Synchronizes the system clock via `w32tm.exe` (domain-hierarchy-aware on Active Directory PCs and `/resync /rediscover` on standalone or Entra-joined PCs) so TLS certificate checks for Windows Update, Store, and WinGet do not fail on laptops with drifted clocks. Also checks real kernel uptime via `Win32_OperatingSystem.LastBootUpTime`: because Windows 11 Shutdown uses Fast Startup hibernation by default, a PC can go weeks without a true kernel reload. If real kernel uptime is 14 days or more, WinDetox recommends a full Restart after the summary report.
 
 * **Windows Update (& Other Microsoft Products):**
-  Uses the native Windows Update Agent COM API. Automatically enables the built-in Microsoft Update catalog (*"Receive updates for other Microsoft products"*) so runtimes such as .NET and Visual C++ Redistributables receive security patches alongside the OS. When the **Drivers & BIOS/UEFI Firmware** sub-toggle is checked, recommended automatic hardware drivers and firmware are included while experimental "Optional" drivers (`BrowseOnly`) are skipped. Respects paused updates and Group Policy driver blocks.
+  Uses the native Windows Update Agent COM API. If Windows Updates are currently paused in Settings, WinDetox automatically resumes them (and leaves them active after finishing). Automatically enables the built-in Microsoft Update catalog (*"Receive updates for other Microsoft products"*) so runtimes such as .NET and Visual C++ Redistributables receive security patches alongside the OS. When the **Drivers & BIOS/UEFI Firmware** sub-toggle is checked, recommended automatic hardware drivers and firmware are included while experimental "Optional" drivers (`BrowseOnly`) are skipped. When the **Get latest & preview updates (opt-in + UsoClient scan)** sub-toggle is checked, WinDetox also enables Windows' *"Get the latest updates as soon as they're available"* setting (`IsContinuousInnovationOptedIn=1`, respecting Group Policy) and triggers a monitored `UsoClient.exe StartInteractiveScan` pass so Windows Update Orchestrator (`UsoSvc`) can pick up and install latest/preview updates delivered through Windows' flighting catalog (`DCat Flighting Prod`) that are not exposed to the public WUA COM API. Respects Group Policy update and driver blocks.
 
 * **Microsoft Defender Definitions:**
   Updates virus and malware definitions in an isolated 90-second bounded process via `MpCmdRun.exe -SignatureUpdate` (with `Update-MpSignature` fallback, or fast-skipping if Windows Update just installed `KB2267602` in the same run). Works even while Windows Updates are paused, and skips automatically if a third-party antivirus has disabled Microsoft Defender.

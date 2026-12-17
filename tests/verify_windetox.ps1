@@ -91,7 +91,11 @@ $requiredFunctions = @(
     "Classify-PnpDeviceErrors",
     "Evaluate-WinmgmtVerifyResult",
     "Invoke-WinmgmtCommandWithTimeout",
-    "Test-WmiRepositoryAndCoreServices"
+    "Test-WmiRepositoryAndCoreServices",
+    "Enable-WindowsContinuousInnovation",
+    "Resume-WindowsUpdatesIfPaused",
+    "Get-UsoInteractiveUpdateEvents",
+    "Invoke-UsoInteractiveUpdatePass"
 )
 foreach ($fnName in $requiredFunctions) {
     $def = $fnDefs | Where-Object { $_.Name -eq $fnName } | Select-Object -First 1
@@ -101,11 +105,11 @@ foreach ($fnName in $requiredFunctions) {
     }
 }
 
-# 3. Verify 4-group collapsible Show-MaintenanceMenu defaults (22 visible rows at startup, 31 total), viewport cursor-anchoring, and Summary TaskName lengths
+# 3. Verify 4-group collapsible Show-MaintenanceMenu defaults (22 visible rows at startup, 32 total), viewport cursor-anchoring, and Summary TaskName lengths
 $menuFn     = ($fnDefs | Where-Object { $_.Name -eq "Show-MaintenanceMenu" } | Select-Object -First 1).Extent.Text
 $menuRowsFn = ($fnDefs | Where-Object { $_.Name -eq "New-MaintenanceMenuRows" } | Select-Object -First 1).Extent.Text
 $expectedCheckedKeys = @(
-    "Updates", "SystemRestorePoint", "TimeSyncUptime", "WindowsUpdate", "WuDrivers",
+    "Updates", "SystemRestorePoint", "TimeSyncUptime", "WindowsUpdate", "WuDrivers", "WuLatestPreview",
     "DefenderUpdates", "StoreUpdates", "OfficeUpdates", "WingetUpdates", "WingetMachine", "WingetUser",
     "DiskStorage", "DiskCleanup", "CleanRecycleBin", "CleanPreviousWindows",
     "TempCacheSweep", "SpoolerBitsCleanup", "SsdRetrim",
@@ -123,10 +127,10 @@ $liveRows = @(New-MaintenanceMenuRows)
 $liveByKey = @{}
 foreach ($lr in $liveRows) { $liveByKey[$lr.Key] = $lr }
 $initVisible = @(Get-VisibleMaintenanceMenuRows -Rows $liveRows)
-Assert-True ($liveRows.Count -eq 31 -and $initVisible.Count -eq 22) "Collapsible menu hides 5 sub-toggles and 4 Advanced tasks by default (22 visible rows out of 31)"
+Assert-True ($liveRows.Count -eq 32 -and $initVisible.Count -eq 22) "Collapsible menu hides 6 sub-toggles and 4 Advanced tasks by default (22 visible rows out of 32)"
 Assert-True ($liveByKey["Updates"].Expanded -and $liveByKey["DiskStorage"].Expanded -and $liveByKey["SystemHealth"].Expanded -and (-not $liveByKey["Advanced"].Expanded) -and (-not $liveByKey["WindowsUpdate"].Expanded) -and (-not $liveByKey["WingetUpdates"].Expanded) -and (-not $liveByKey["DiskCleanup"].Expanded)) "Default expanded state: 3 active groups expanded; sub-option tasks and GROUP: Advanced collapsed"
 Assert-True (
-    ((Get-MaintenanceRowCollapsedSuffix -Row $liveByKey["WindowsUpdate"] -AllRows $liveRows -ByKey $liveByKey) -eq " [+Drivers]") -and
+    ((Get-MaintenanceRowCollapsedSuffix -Row $liveByKey["WindowsUpdate"] -AllRows $liveRows -ByKey $liveByKey) -eq " [+Drivers, +Latest]") -and
     ((Get-MaintenanceRowCollapsedSuffix -Row $liveByKey["WingetUpdates"] -AllRows $liveRows -ByKey $liveByKey) -eq " [Machine, User]") -and
     ((Get-MaintenanceRowCollapsedSuffix -Row $liveByKey["DiskCleanup"]   -AllRows $liveRows -ByKey $liveByKey) -eq " [+Recycle Bin, +Windows.old]") -and
     ((Get-MaintenanceRowCollapsedSuffix -Row $liveByKey["Advanced"]      -AllRows $liveRows -ByKey $liveByKey) -eq " (0/4 selected)")
@@ -136,7 +140,55 @@ $liveByKey["WindowsUpdate"].Expanded = $true
 $liveByKey["WingetUpdates"].Expanded = $true
 $liveByKey["DiskCleanup"].Expanded = $true
 $allExpandedVisible = @(Get-VisibleMaintenanceMenuRows -Rows $liveRows)
-Assert-True ($allExpandedVisible.Count -eq 31) "Expanding all collapsible groups and parent tasks reveals all 31 rows"
+Assert-True ($allExpandedVisible.Count -eq 32) "Expanding all collapsible groups and parent tasks reveals all 32 rows"
+
+# 3b. Verify Enable-WindowsContinuousInnovation against isolated HKCU test keys (normal enable + idempotent + GP block)
+$ciTestRoot = "HKCU:\Software\WinDetox_VerifyCI_$([Guid]::NewGuid().ToString('N').Substring(0,8))"
+$ciSettingsPath = Join-Path $ciTestRoot "UXSettings"
+$ciPolicyPath   = Join-Path $ciTestRoot "Policy"
+try {
+    $ciFirst = Enable-WindowsContinuousInnovation -RegistryPath $ciSettingsPath -PolicyPath $ciPolicyPath -SkipUsoRefresh
+    Assert-True ($ciFirst.Enabled -and $ciFirst.Changed -and (-not $ciFirst.PolicyBlocked)) "Enable-WindowsContinuousInnovation enables IsContinuousInnovationOptedIn=1 when unset"
+    $ciSecond = Enable-WindowsContinuousInnovation -RegistryPath $ciSettingsPath -PolicyPath $ciPolicyPath -SkipUsoRefresh
+    Assert-True ($ciSecond.Enabled -and (-not $ciSecond.Changed) -and (-not $ciSecond.PolicyBlocked)) "Enable-WindowsContinuousInnovation is idempotent when already enabled"
+    New-Item -Path $ciPolicyPath -Force | Out-Null
+    Set-ItemProperty -Path $ciPolicyPath -Name "AllowTemporaryEnterpriseFeatureControl" -Value 0 -Type DWord
+    $ciBlocked = Enable-WindowsContinuousInnovation -RegistryPath $ciSettingsPath -PolicyPath $ciPolicyPath -SkipUsoRefresh
+    Assert-True ((-not $ciBlocked.Enabled) -and $ciBlocked.PolicyBlocked) "Enable-WindowsContinuousInnovation respects AllowTemporaryEnterpriseFeatureControl=0 Group Policy"
+
+    # 3b2. Verify Get-UsoInteractiveUpdateEvents runs cleanly in both PS 5.1 and PS 7 (no Generic.List @() binder crash)
+    $usoEvTest = @(Get-UsoInteractiveUpdateEvents -Since (Get-Date).AddMinutes(-15))
+    Assert-True ($null -ne $usoEvTest) "Get-UsoInteractiveUpdateEvents returns cleanly without ArgumentException in $($PSVersionTable.PSEdition) $($PSVersionTable.PSVersion)"
+
+    # 3c. Verify Resume-WindowsUpdatesIfPaused clears UX pause timestamps and UpdatePolicy pause flags
+    $wuUxPath  = Join-Path $ciTestRoot "PauseUX"
+    $wuPolPath = Join-Path $ciTestRoot "PauseUpdatePolicy"
+    New-Item -Path $wuUxPath -Force | Out-Null
+    New-Item -Path $wuPolPath -Force | Out-Null
+    $unpausedRes = Resume-WindowsUpdatesIfPaused -UxSettingsPath $wuUxPath -UpdatePolicyPath $wuPolPath -SkipUsoRefresh
+    Assert-True ((-not $unpausedRes.WasPaused) -and (-not $unpausedRes.Resumed)) "Resume-WindowsUpdatesIfPaused is a no-op when updates are not paused"
+    $futureIso = (Get-Date).ToUniversalTime().AddDays(3).ToString("yyyy-MM-ddTHH:mm:ssZ")
+    Set-ItemProperty -Path $wuUxPath -Name "PauseUpdatesExpiryTime" -Value $futureIso -Type String
+    Set-ItemProperty -Path $wuUxPath -Name "PauseUpdatesStartTime" -Value $futureIso -Type String
+    Set-ItemProperty -Path $wuUxPath -Name "PauseQualityUpdatesEndTime" -Value $futureIso -Type String
+    Set-ItemProperty -Path $wuPolPath -Name "PausedFeatureStatus" -Value 1 -Type DWord
+    Set-ItemProperty -Path $wuPolPath -Name "PausedQualityStatus" -Value 1 -Type DWord
+    $resumedRes = Resume-WindowsUpdatesIfPaused -UxSettingsPath $wuUxPath -UpdatePolicyPath $wuPolPath -SkipUsoRefresh
+    $uxAfter = Get-ItemProperty -Path $wuUxPath -ErrorAction SilentlyContinue
+    $polAfter = Get-ItemProperty -Path $wuPolPath -ErrorAction SilentlyContinue
+    Assert-True (
+        $resumedRes.WasPaused -and $resumedRes.Resumed -and
+        ($null -eq $uxAfter.PSObject.Properties["PauseUpdatesExpiryTime"]) -and
+        ($null -eq $uxAfter.PSObject.Properties["PauseUpdatesStartTime"]) -and
+        ($null -eq $uxAfter.PSObject.Properties["PauseQualityUpdatesEndTime"]) -and
+        ([int]$polAfter.PausedFeatureStatus -eq 0) -and
+        ([int]$polAfter.PausedQualityStatus -eq 0)
+    ) "Resume-WindowsUpdatesIfPaused clears UX pause keys and resets UpdatePolicy pause flags to 0"
+} finally {
+    if (Test-Path -LiteralPath $ciTestRoot) {
+        Remove-Item -LiteralPath $ciTestRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
 Assert-True ($menuFn -match 'LeftArrow' -and $menuFn -match 'RightArrow' -and $menuFn -match '\$anchorOffset' -and $menuFn -match 'SetCursorPosition\(0,\s*\$anchorRow\)') "Show-MaintenanceMenu wires Left/Right fold navigation, ghost-line clearing, and viewport cursor-anchoring"
 
 $taskCallAsts = @($ast.FindAll({

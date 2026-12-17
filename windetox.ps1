@@ -1319,13 +1319,14 @@ function Clear-ConsoleInputBuffer {
 }
 
 function New-MaintenanceMenuRows {
-    # 31 total rows across 4 groups; sub-toggles and GROUP: Advanced start collapsed so only 22 rows render at startup (fitting a standard 30-row terminal):
+    # 32 total rows across 4 groups; sub-toggles and GROUP: Advanced start collapsed so only 22 rows render at startup (fitting a standard 30-row terminal):
     return @(
         [PSCustomObject]@{ Kind = "Group";     Key = "Updates";              Group = "Updates";      Parent = $null;           Collapsible = $true;  Expanded = $true;  DefaultExpanded = $true;  Checked = $true;  Default = $true;  Label = "GROUP: Updates" }
         [PSCustomObject]@{ Kind = "Task";      Key = "SystemRestorePoint";   Group = "Updates";      Parent = $null;           Collapsible = $false; Expanded = $false; DefaultExpanded = $false; Checked = $true;  Default = $true;  Label = "Pre-Run System Restore Point (24h throttle; skips if protection off)" }
         [PSCustomObject]@{ Kind = "Task";      Key = "TimeSyncUptime";       Group = "Updates";      Parent = $null;           Collapsible = $false; Expanded = $false; DefaultExpanded = $false; Checked = $true;  Default = $true;  Label = "Windows Time Sync & Uptime Check (w32tm resync + Fast Startup check)" }
         [PSCustomObject]@{ Kind = "Task";      Key = "WindowsUpdate";        Group = "Updates";      Parent = $null;           Collapsible = $true;  Expanded = $false; DefaultExpanded = $false; Checked = $true;  Default = $true;  Label = "Windows Update (& Other Microsoft Products)" }
         [PSCustomObject]@{ Kind = "SubToggle"; Key = "WuDrivers";            Group = "Updates";      Parent = "WindowsUpdate"; Collapsible = $false; Expanded = $false; DefaultExpanded = $false; Checked = $true;  Default = $true;  Label = "Drivers & BIOS/UEFI Firmware (automatic/recommended)" }
+        [PSCustomObject]@{ Kind = "SubToggle"; Key = "WuLatestPreview";      Group = "Updates";      Parent = "WindowsUpdate"; Collapsible = $false; Expanded = $false; DefaultExpanded = $false; Checked = $true;  Default = $true;  Label = "Get latest & preview updates (opt-in + UsoClient scan)" }
         [PSCustomObject]@{ Kind = "Task";      Key = "DefenderUpdates";      Group = "Updates";      Parent = $null;           Collapsible = $false; Expanded = $false; DefaultExpanded = $false; Checked = $true;  Default = $true;  Label = "Microsoft Defender Definitions" }
         [PSCustomObject]@{ Kind = "Task";      Key = "StoreUpdates";         Group = "Updates";      Parent = $null;           Collapsible = $false; Expanded = $false; DefaultExpanded = $false; Checked = $true;  Default = $true;  Label = "Microsoft Store Updates" }
         [PSCustomObject]@{ Kind = "Task";      Key = "OfficeUpdates";        Group = "Updates";      Parent = $null;           Collapsible = $false; Expanded = $false; DefaultExpanded = $false; Checked = $true;  Default = $true;  Label = "Office 365 Updates" }
@@ -1413,7 +1414,11 @@ function Get-MaintenanceRowCollapsedSuffix {
 
     switch ($Row.Key) {
         "WindowsUpdate" {
-            if ($ByKey["WuDrivers"].Checked) { return " [+Drivers]" }
+            $drv = $ByKey["WuDrivers"].Checked
+            $lat = $ByKey["WuLatestPreview"].Checked
+            if ($drv -and $lat) { return " [+Drivers, +Latest]" }
+            if ($drv)           { return " [+Drivers]" }
+            if ($lat)           { return " [+Latest]" }
             return " [Software only]"
         }
         "WingetUpdates" {
@@ -1763,6 +1768,7 @@ function Show-MaintenanceMenu {
                             TimeSyncUptime       = $byKey["TimeSyncUptime"].Checked
                             WindowsUpdate        = $wuEnabled
                             WuDrivers            = ($wuEnabled -and $byKey["WuDrivers"].Checked)
+                            WuLatestPreview      = ($wuEnabled -and $byKey["WuLatestPreview"].Checked)
                             DefenderUpdates      = $byKey["DefenderUpdates"].Checked
                             StoreUpdates         = $byKey["StoreUpdates"].Checked
                             OfficeUpdates        = $byKey["OfficeUpdates"].Checked
@@ -1831,6 +1837,7 @@ function Show-MaintenanceMenu {
                     TimeSyncUptime       = $byKey["TimeSyncUptime"].Checked
                     WindowsUpdate        = $wuEnabled
                     WuDrivers            = ($wuEnabled -and $byKey["WuDrivers"].Checked)
+                    WuLatestPreview      = ($wuEnabled -and $byKey["WuLatestPreview"].Checked)
                     DefenderUpdates      = $byKey["DefenderUpdates"].Checked
                     StoreUpdates         = $byKey["StoreUpdates"].Checked
                     OfficeUpdates        = $byKey["OfficeUpdates"].Checked
@@ -2468,7 +2475,7 @@ function Get-LocalUserProfileRoots {
         }
     }
 
-    return @($results)
+    return $results.ToArray()
 }
 
 function Build-MultiProfileTempSweepTargets {
@@ -3675,6 +3682,500 @@ function Register-MicrosoftUpdateService {
             ServiceId       = $muServiceId
             ErrorMessage    = $_.Exception.Message
         }
+    }
+}
+
+function Enable-WindowsContinuousInnovation {
+    param (
+        [string]$RegistryPath = "HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings",
+        [string]$PolicyPath   = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate",
+        [switch]$SkipUsoRefresh
+    )
+
+    try {
+        if (Test-Path -LiteralPath $PolicyPath) {
+            $pol = Get-ItemProperty -Path $PolicyPath -ErrorAction SilentlyContinue
+            if ($pol) {
+                if ($pol.DisableWindowsUpdateAccess -eq 1 -or $pol.SetDisableUXWUAccess -eq 1) {
+                    return [PSCustomObject]@{
+                        Enabled       = $false
+                        Changed       = $false
+                        PolicyBlocked = $true
+                        Reason        = "Blocked by Windows Update UX Group Policy"
+                        ErrorMessage  = ""
+                    }
+                }
+                if ($null -ne $pol.AllowTemporaryEnterpriseFeatureControl -and [int]$pol.AllowTemporaryEnterpriseFeatureControl -eq 0) {
+                    return [PSCustomObject]@{
+                        Enabled       = $false
+                        Changed       = $false
+                        PolicyBlocked = $true
+                        Reason        = "Blocked by Group Policy (AllowTemporaryEnterpriseFeatureControl=0)"
+                        ErrorMessage  = ""
+                    }
+                }
+            }
+        }
+
+        $current = $null
+        if (Test-Path -LiteralPath $RegistryPath) {
+            $current = (Get-ItemProperty -Path $RegistryPath -Name "IsContinuousInnovationOptedIn" -ErrorAction SilentlyContinue).IsContinuousInnovationOptedIn
+        } else {
+            New-Item -Path $RegistryPath -Force | Out-Null
+        }
+
+        if ($null -ne $current -and [int]$current -eq 1) {
+            return [PSCustomObject]@{
+                Enabled       = $true
+                Changed       = $false
+                PolicyBlocked = $false
+                Reason        = "Already enabled"
+                ErrorMessage  = ""
+            }
+        }
+
+        Set-ItemProperty -Path $RegistryPath -Name "IsContinuousInnovationOptedIn" -Value 1 -Type DWord -ErrorAction Stop
+        try {
+            $epochMs = [long]([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
+            Set-ItemProperty -Path $RegistryPath -Name "CIOptinModified" -Value $epochMs -Type QWord -ErrorAction SilentlyContinue
+        } catch {}
+
+        if (-not $SkipUsoRefresh) {
+            $usoExe = Join-Path -Path $env:SystemRoot -ChildPath "System32\UsoClient.exe"
+            if (Test-Path -LiteralPath $usoExe) {
+                try {
+                    Start-Process -FilePath $usoExe -ArgumentList "RefreshSettings" -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+                    Start-Sleep -Seconds 2
+                } catch {}
+            }
+        }
+
+        return [PSCustomObject]@{
+            Enabled       = $true
+            Changed       = $true
+            PolicyBlocked = $false
+            Reason        = "Enabled via registry (IsContinuousInnovationOptedIn=1)"
+            ErrorMessage  = ""
+        }
+    } catch {
+        return [PSCustomObject]@{
+            Enabled       = $false
+            Changed       = $false
+            PolicyBlocked = $false
+            Reason        = "Failed to update registry"
+            ErrorMessage  = $_.Exception.Message
+        }
+    }
+}
+
+function Resume-WindowsUpdatesIfPaused {
+    param (
+        [string]$UxSettingsPath   = "HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings",
+        [string]$UpdatePolicyPath = "HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UpdatePolicy\Settings",
+        [switch]$SkipUsoRefresh
+    )
+
+    $expiryKeys = @("PauseUpdatesExpiryTime", "PauseQualityUpdatesEndTime", "PauseFeatureUpdatesEndTime")
+    $allUxPauseKeys = @(
+        "PauseUpdatesExpiryTime", "PauseUpdatesStartTime",
+        "PauseQualityUpdatesEndTime", "PauseQualityUpdatesStartTime",
+        "PauseFeatureUpdatesEndTime", "PauseFeatureUpdatesStartTime"
+    )
+
+    $pausedUntil = $null
+    $isPolicyPaused = $false
+    $hasAnyUxKey = $false
+
+    try {
+        if (Test-Path -LiteralPath $UxSettingsPath) {
+            $uxProps = Get-ItemProperty -Path $UxSettingsPath -ErrorAction SilentlyContinue
+            if ($uxProps) {
+                foreach ($k in $allUxPauseKeys) {
+                    if ($null -ne $uxProps.PSObject.Properties[$k]) {
+                        $hasAnyUxKey = $true
+                    }
+                }
+                foreach ($ek in $expiryKeys) {
+                    $val = $uxProps.$ek
+                    if ($val) {
+                        try {
+                            $dt = [datetime]$val
+                            if ($dt -gt (Get-Date)) {
+                                if ($null -eq $pausedUntil -or $dt -gt $pausedUntil) {
+                                    $pausedUntil = $dt
+                                }
+                            }
+                        } catch {}
+                    }
+                }
+            }
+        }
+
+        if (Test-Path -LiteralPath $UpdatePolicyPath) {
+            $polProps = Get-ItemProperty -Path $UpdatePolicyPath -ErrorAction SilentlyContinue
+            if ($polProps) {
+                if (($null -ne $polProps.PausedFeatureStatus -and [int]$polProps.PausedFeatureStatus -eq 1) -or
+                    ($null -ne $polProps.PausedQualityStatus -and [int]$polProps.PausedQualityStatus -eq 1)) {
+                    $isPolicyPaused = $true
+                }
+            }
+        }
+
+        if ((-not $pausedUntil) -and (-not $isPolicyPaused)) {
+            return [PSCustomObject]@{
+                WasPaused    = $false
+                Resumed      = $false
+                PausedUntil  = $null
+                ErrorMessage = ""
+            }
+        }
+
+        if ($hasAnyUxKey -and (Test-Path -LiteralPath $UxSettingsPath)) {
+            foreach ($k in $allUxPauseKeys) {
+                Remove-ItemProperty -Path $UxSettingsPath -Name $k -ErrorAction SilentlyContinue
+            }
+        }
+
+        if (Test-Path -LiteralPath $UpdatePolicyPath) {
+            Set-ItemProperty -Path $UpdatePolicyPath -Name "PausedFeatureStatus" -Value 0 -Type DWord -ErrorAction SilentlyContinue
+            Set-ItemProperty -Path $UpdatePolicyPath -Name "PausedQualityStatus" -Value 0 -Type DWord -ErrorAction SilentlyContinue
+        }
+
+        if (-not $SkipUsoRefresh) {
+            $usoExe = Join-Path -Path $env:SystemRoot -ChildPath "System32\UsoClient.exe"
+            if (Test-Path -LiteralPath $usoExe) {
+                try {
+                    Start-Process -FilePath $usoExe -ArgumentList "RefreshSettings" -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+                    Start-Sleep -Seconds 2
+                } catch {}
+            }
+        }
+
+        return [PSCustomObject]@{
+            WasPaused    = $true
+            Resumed      = $true
+            PausedUntil  = $pausedUntil
+            ErrorMessage = ""
+        }
+    } catch {
+        return [PSCustomObject]@{
+            WasPaused    = ($null -ne $pausedUntil -or $isPolicyPaused)
+            Resumed      = $false
+            PausedUntil  = $pausedUntil
+            ErrorMessage = $_.Exception.Message
+        }
+    }
+}
+
+function Get-UsoInteractiveUpdateEvents {
+    param (
+        [Parameter(Mandatory = $true)]
+        [datetime]$Since
+    )
+
+    $storeGuid = "855e8a7c-ecb4-4ca3-b045-1dfa50104289"
+    $results = New-Object System.Collections.Generic.List[object]
+
+    try {
+        $rawEvents = @(Get-WinEvent -FilterHashtable @{
+            LogName   = "Microsoft-Windows-WindowsUpdateClient/Operational"
+            StartTime = $Since
+        } -ErrorAction SilentlyContinue | Sort-Object TimeCreated, RecordId)
+
+        foreach ($ev in $rawEvents) {
+            $id = [int]$ev.Id
+            if ($id -notin @(19, 20, 25, 26, 27, 41, 43, 44)) { continue }
+
+            $dataMap = @{}
+            try {
+                $xml = [xml]$ev.ToXml()
+                foreach ($node in @($xml.Event.EventData.Data)) {
+                    if ($node -and $node.Name) {
+                        $dataMap[$node.Name] = [string]$node.'#text'
+                    }
+                }
+            } catch {}
+
+            $svcGuid = if ($dataMap.ContainsKey("serviceGuid")) { ($dataMap["serviceGuid"] -replace '[{}]', '').ToLowerInvariant() } else { "" }
+            $title   = if ($dataMap.ContainsKey("updateTitle")) { $dataMap["updateTitle"] } else { "" }
+
+            # Ignore Microsoft Store service scans and Store app packages (handled by Task 2)
+            if ($svcGuid -eq $storeGuid) { continue }
+            if ($title -and ($title -match '^[0-9A-Za-z]{12}-')) { continue }
+
+            $uCount = 0
+            if ($dataMap.ContainsKey("updateCount")) {
+                $parsed = 0
+                if ([int]::TryParse($dataMap["updateCount"], [ref]$parsed)) { $uCount = $parsed }
+            }
+
+            $errCode = if ($dataMap.ContainsKey("errorCode")) { $dataMap["errorCode"] } else { "" }
+
+            $results.Add([PSCustomObject]@{
+                RecordId    = [long]$ev.RecordId
+                TimeCreated = $ev.TimeCreated
+                Id          = $id
+                ServiceGuid = $svcGuid
+                UpdateCount = $uCount
+                Title       = $title
+                ErrorCode   = $errCode
+            }) | Out-Null
+        }
+    } catch {}
+
+    return $results.ToArray()
+}
+
+function Invoke-UsoInteractiveUpdatePass {
+    param (
+        [int]$ScanTimeoutSeconds    = 90,
+        [int]$InstallTimeoutMinutes = 25
+    )
+
+    $usoExe = Join-Path -Path $env:SystemRoot -ChildPath "System32\UsoClient.exe"
+    if (-not (Test-Path -LiteralPath $usoExe)) {
+        return [PSCustomObject]@{
+            Supported           = $false
+            FoundCount          = 0
+            InstalledTitles     = @()
+            FailedTitles        = @()
+            FoundNotAutoStarted = $false
+            RebootRequired      = $false
+            TimedOut            = $false
+            ErrorMessage        = "UsoClient.exe not found"
+        }
+    }
+
+    $dcatGuid = "8b24b027-1dee-babb-9a95-3517dfb9c552"
+    $since = (Get-Date).AddSeconds(-1)
+    $rebootBefore = $false
+    try { $rebootBefore = [bool](Test-IsServicingRebootPending).Pending } catch {}
+
+    Write-Log "Triggering Windows Update Orchestrator interactive scan (UsoClient StartInteractiveScan)..." "INFO"
+    Write-Host "Scanning for latest/preview updates via Windows Update Orchestrator..." -ForegroundColor Cyan
+
+    try {
+        Start-Process -FilePath $usoExe -ArgumentList "StartInteractiveScan" -WindowStyle Hidden -Wait -ErrorAction Stop
+    } catch {
+        return [PSCustomObject]@{
+            Supported           = $true
+            FoundCount          = 0
+            InstalledTitles     = @()
+            FailedTitles        = @()
+            FoundNotAutoStarted = $false
+            RebootRequired      = $false
+            TimedOut            = $false
+            ErrorMessage        = $_.Exception.Message
+        }
+    }
+
+    $scanDeadline = (Get-Date).AddSeconds($ScanTimeoutSeconds)
+    $lastHeartbeat = Get-Date
+    $seenRecordIds = @{}
+    $startedTitles = @{}
+    $installedTitles = New-Object System.Collections.Generic.List[string]
+    $failedTitles = New-Object System.Collections.Generic.List[string]
+    $foundCount = 0
+    $sawDcatZero = $false
+    $firstOtherZeroAt = $null
+    $sawActivity = $false
+    $lastEventAt = Get-Date
+    $scanDetectedAt = $null
+
+    $IngestEvents = {
+        $evs = @(Get-UsoInteractiveUpdateEvents -Since $since)
+        foreach ($ev in $evs) {
+            if ($seenRecordIds.ContainsKey($ev.RecordId)) { continue }
+            $seenRecordIds[$ev.RecordId] = $true
+            $script:usoLastEventAt = Get-Date
+
+            switch ($ev.Id) {
+                26 {
+                    if ($ev.UpdateCount -gt 0) {
+                        $script:usoFoundCount += $ev.UpdateCount
+                        if (-not $script:usoScanDetectedAt) { $script:usoScanDetectedAt = Get-Date }
+                        Write-Log "Update Orchestrator detected $($ev.UpdateCount) update(s) (Service: $($ev.ServiceGuid))." "INFO"
+                        Write-Host " -> Update Orchestrator detected $($ev.UpdateCount) latest/preview update(s); monitoring download & install..." -ForegroundColor Cyan
+                    } else {
+                        if ($ev.ServiceGuid -eq $dcatGuid) {
+                            $script:usoSawDcatZero = $true
+                        } elseif (-not $script:usoFirstOtherZeroAt) {
+                            $script:usoFirstOtherZeroAt = Get-Date
+                        }
+                    }
+                }
+                44 {
+                    $script:usoSawActivity = $true
+                    if ($ev.Title) { $startedTitles[$ev.Title] = "Downloading" }
+                    Write-Log "  [USO] Downloading: $($ev.Title)" "INFO"
+                    Write-Host "  - Downloading: $($ev.Title)" -ForegroundColor Gray
+                }
+                41 {
+                    $script:usoSawActivity = $true
+                    if ($ev.Title) { $startedTitles[$ev.Title] = "Downloaded" }
+                    Write-Log "  [USO] Downloaded: $($ev.Title)" "INFO"
+                }
+                43 {
+                    $script:usoSawActivity = $true
+                    if ($ev.Title) { $startedTitles[$ev.Title] = "Installing" }
+                    Write-Log "  [USO] Installing: $($ev.Title)" "INFO"
+                    Write-Host "  - Installing: $($ev.Title)" -ForegroundColor Cyan
+                }
+                19 {
+                    $script:usoSawActivity = $true
+                    if ($ev.Title) {
+                        $startedTitles[$ev.Title] = "Installed"
+                        if (-not $installedTitles.Contains($ev.Title)) {
+                            $installedTitles.Add($ev.Title) | Out-Null
+                        }
+                    }
+                    Write-Log "  [USO] Installed: $($ev.Title)" "SUCCESS"
+                    Write-Host "  - Installed: $($ev.Title)" -ForegroundColor Green
+                }
+                20 {
+                    $script:usoSawActivity = $true
+                    $failLabel = if ($ev.ErrorCode) { "$($ev.Title) (Error: $($ev.ErrorCode))" } else { $ev.Title }
+                    if ($ev.Title) { $startedTitles[$ev.Title] = "Failed" }
+                    if ($failLabel -and (-not $failedTitles.Contains($failLabel))) {
+                        $failedTitles.Add($failLabel) | Out-Null
+                    }
+                    Write-Log "  [USO] Failed: $failLabel" "WARNING"
+                    Write-Host "  - Failed: $failLabel" -ForegroundColor Yellow
+                }
+                25 {
+                    Write-Log "  [USO] Scan reported an error event (Event ID 25)." "WARNING"
+                }
+            }
+        }
+    }
+
+    $script:usoFoundCount = 0
+    $script:usoSawDcatZero = $false
+    $script:usoFirstOtherZeroAt = $null
+    $script:usoSawActivity = $false
+    $script:usoLastEventAt = Get-Date
+    $script:usoScanDetectedAt = $null
+
+    # Phase A: Wait for interactive scan result
+    while ((Get-Date) -lt $scanDeadline) {
+        Start-Sleep -Seconds 3
+        & $IngestEvents
+
+        if ($script:usoFoundCount -gt 0 -or $script:usoSawActivity) {
+            break
+        }
+
+        $elapsed = ((Get-Date) - $since).TotalSeconds
+        if ($script:usoSawDcatZero -and $elapsed -ge 15) {
+            break
+        }
+        if ($script:usoFirstOtherZeroAt -and (((Get-Date) - $script:usoFirstOtherZeroAt).TotalSeconds -ge 35)) {
+            break
+        }
+
+        if (((Get-Date) - $lastHeartbeat).TotalSeconds -ge 15) {
+            Write-Host "  ... waiting for Update Orchestrator scan ($([int]$elapsed)s)..." -ForegroundColor DarkGray
+            $lastHeartbeat = Get-Date
+        }
+    }
+
+    $foundCount = $script:usoFoundCount
+    $foundNotAutoStarted = $false
+    $timedOut = $false
+
+    # Phase B: Monitor download & installation if updates were detected
+    if ($foundCount -gt 0 -or $script:usoSawActivity) {
+        $installDeadline = (Get-Date).AddMinutes($InstallTimeoutMinutes)
+        $lastHeartbeat = Get-Date
+        $allTerminalSince = $null
+        $stagedPendingRebootSince = $null
+
+        while ((Get-Date) -lt $installDeadline) {
+            Start-Sleep -Seconds 5
+            & $IngestEvents
+
+            $tiActive = (@(Get-Process -Name "TiWorker" -ErrorAction SilentlyContinue).Count -gt 0)
+            $rebootNow = $false
+            try { $rebootNow = [bool](Test-IsServicingRebootPending).Pending } catch {}
+            $inProgressCount = 0
+            foreach ($st in $startedTitles.Values) {
+                if ($st -in @("Downloading", "Downloaded", "Installing")) { $inProgressCount++ }
+            }
+
+            # Cumulative/flighting OS updates often do not log Event ID 19 until after reboot;
+            # once CBS\RebootPending or WU\RebootRequired flips True and TiWorker finishes, staging is complete.
+            if ($rebootNow -and (-not $rebootBefore) -and (-not $tiActive)) {
+                if (-not $stagedPendingRebootSince) { $stagedPendingRebootSince = Get-Date }
+                if (((Get-Date) - $stagedPendingRebootSince).TotalSeconds -ge 10) {
+                    $promoted = 0
+                    foreach ($kv in @($startedTitles.GetEnumerator())) {
+                        if ($kv.Value -in @("Downloading", "Downloaded", "Installing")) {
+                            if (-not $installedTitles.Contains($kv.Key)) {
+                                $installedTitles.Add($kv.Key) | Out-Null
+                            }
+                            Write-Log "  [USO] Staged (Pending Restart): $($kv.Key)" "SUCCESS"
+                            Write-Host "  - Staged (Pending Restart): $($kv.Key)" -ForegroundColor Green
+                            $promoted++
+                        }
+                    }
+                    if ($promoted -eq 0 -and $installedTitles.Count -eq 0) {
+                        $installedTitles.Add("Windows Update (Pending Restart)") | Out-Null
+                        Write-Log "  [USO] Update staged and awaiting restart (servicing reboot pending)." "SUCCESS"
+                        Write-Host "  - Update staged and awaiting restart." -ForegroundColor Green
+                    }
+                    break
+                }
+            } else {
+                $stagedPendingRebootSince = $null
+            }
+
+            if (-not $script:usoSawActivity) {
+                if ($script:usoScanDetectedAt -and (((Get-Date) - $script:usoScanDetectedAt).TotalSeconds -ge 90) -and (-not $tiActive)) {
+                    $foundNotAutoStarted = $true
+                    break
+                }
+            } else {
+                $hasTerminal = ($installedTitles.Count -gt 0 -or $failedTitles.Count -gt 0)
+                if ($hasTerminal -and $inProgressCount -eq 0 -and (-not $tiActive)) {
+                    if (-not $allTerminalSince) { $allTerminalSince = Get-Date }
+                    if (((Get-Date) - $allTerminalSince).TotalSeconds -ge 10) {
+                        break
+                    }
+                } else {
+                    $allTerminalSince = $null
+                }
+
+                if ($hasTerminal -and (-not $tiActive) -and (((Get-Date) - $script:usoLastEventAt).TotalSeconds -ge 60)) {
+                    break
+                }
+            }
+
+            if (((Get-Date) - $lastHeartbeat).TotalSeconds -ge 20) {
+                $mins = [Math]::Round(((Get-Date) - $since).TotalMinutes, 1)
+                $stateHint = if ($tiActive) { "TrustedInstaller active" } elseif ($rebootNow -and (-not $rebootBefore)) { "finalizing pending restart" } elseif ($inProgressCount -gt 0) { "in progress" } else { "monitoring" }
+                Write-Host "  ... Update Orchestrator still running ($stateHint, ${mins}m elapsed)..." -ForegroundColor DarkGray
+                $lastHeartbeat = Get-Date
+            }
+        }
+
+        if ((Get-Date) -ge $installDeadline) {
+            $timedOut = $true
+        }
+    }
+
+    $rebootAfter = $false
+    try { $rebootAfter = [bool](Test-IsServicingRebootPending).Pending } catch {}
+    $rebootRequired = ($rebootAfter -and (-not $rebootBefore)) -or ($rebootAfter -and $installedTitles.Count -gt 0)
+
+    return [PSCustomObject]@{
+        Supported           = $true
+        FoundCount          = $foundCount
+        InstalledTitles     = $installedTitles.ToArray()
+        FailedTitles        = $failedTitles.ToArray()
+        FoundNotAutoStarted = $foundNotAutoStarted
+        RebootRequired      = $rebootRequired
+        TimedOut            = $timedOut
+        ErrorMessage        = ""
     }
 }
 
@@ -6102,8 +6603,10 @@ $SelectedList = @()
 if ($Plan.SystemRestorePoint) { $SelectedList += "SystemRestorePoint" }
 if ($Plan.TimeSyncUptime)     { $SelectedList += "TimeSyncUptime" }
 if ($Plan.WindowsUpdate) {
-    $wuDesc = if ($Plan.WuDrivers) { "WindowsUpdate(+Drivers)" } else { "WindowsUpdate(SoftwareOnly)" }
-    $SelectedList += $wuDesc
+    $wuOpts = @()
+    if ($Plan.WuDrivers)       { $wuOpts += "+Drivers" } else { $wuOpts += "SoftwareOnly" }
+    if ($Plan.WuLatestPreview) { $wuOpts += "+Latest" }
+    $SelectedList += ("WindowsUpdate({0})" -f ($wuOpts -join ","))
 }
 if ($Plan.DefenderUpdates)    { $SelectedList += "DefenderUpdates" }
 if ($Plan.StoreUpdates)       { $SelectedList += "StoreUpdates" }
@@ -6255,31 +6758,19 @@ Invoke-MaintenanceTask -TaskName "Windows Update" -EstTime "5-15 Minutes" -Actio
         return
     }
 
-    # 3. Check if updates are paused by the user
-    $uxSettingsPath = "HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings"
-    $PauseKeys = @("PauseUpdatesExpiryTime", "PauseQualityUpdatesEndTime", "PauseFeatureUpdatesEndTime")
-    $pausedUntil = $null
-
-    foreach ($Key in $PauseKeys) {
-        $expiry = (Get-ItemProperty -Path $uxSettingsPath -Name $Key -ErrorAction SilentlyContinue).$Key
-        if ($expiry) {
-            try {
-                $expiryDate = [datetime]$expiry
-                if ($expiryDate -gt (Get-Date)) {
-                    if ($null -eq $pausedUntil -or $expiryDate -gt $pausedUntil) {
-                        $pausedUntil = $expiryDate
-                    }
-                }
-            } catch {}
+    # 3. If Windows Updates are currently paused, resume them immediately and leave them active
+    $resumeRes = Resume-WindowsUpdatesIfPaused
+    if ($resumeRes.WasPaused) {
+        $untilHint = if ($resumeRes.PausedUntil) { " (was paused until $($resumeRes.PausedUntil.ToString('yyyy-MM-dd HH:mm')))" } else { "" }
+        if ($resumeRes.Resumed) {
+            Write-Log "Windows Updates were paused$untilHint; resumed automatically and left active." "INFO"
+            Write-Host " -> Resumed paused Windows Updates$untilHint (kept active)." -ForegroundColor Cyan
+        } else {
+            Write-Log "Windows Updates are paused$untilHint and could not be resumed ($($resumeRes.ErrorMessage))." "WARNING"
+            Write-Host " -> Skipped: Windows Updates are paused$untilHint and could not be resumed." -ForegroundColor Yellow
+            $Global:CurrentTaskStatus = "Skipped"
+            return
         }
-    }
-    
-    if ($pausedUntil) {
-        $formattedDate = $pausedUntil.ToString("yyyy-MM-dd HH:mm")
-        Write-Log "Windows Updates are paused until $formattedDate." "WARNING"
-        Write-Host " -> Skipped: Windows Updates are paused until $formattedDate." -ForegroundColor Yellow
-        $Global:CurrentTaskStatus = "Skipped"
-        return
     }
 
     # 4. Ensure Microsoft Update ("Other Microsoft Products") catalog is registered when possible
@@ -6332,106 +6823,180 @@ Invoke-MaintenanceTask -TaskName "Windows Update" -EstTime "5-15 Minutes" -Actio
         }
     }
 
+    $wuaInstalledCount = 0
+    $wuaFailedCount = 0
+    $wuaRebootRequired = $false
+
     if ($SearchResult.Updates.Count -eq 0) {
-        Write-Log "No new updates found." "INFO"
-        Write-Host " -> System is up to date." -ForegroundColor Green
-        return
-    }
+        Write-Log "No new updates found via WUA COM." "INFO"
+        if (-not $Plan.WuLatestPreview) {
+            Write-Host " -> System is up to date." -ForegroundColor Green
+            return
+        }
+    } else {
+        Write-Log "Found $($SearchResult.Updates.Count) raw update candidate(s) from Windows Update:" "INFO"
+        $UpdatesToInstall = New-Object -ComObject Microsoft.Update.UpdateColl
+        $QueuedTitles = @()
+        $SkippedOptionalDrivers = 0
 
-    Write-Log "Found $($SearchResult.Updates.Count) raw update candidate(s) from Windows Update:" "INFO"
-    $UpdatesToInstall = New-Object -ComObject Microsoft.Update.UpdateColl
-    $QueuedTitles = @()
-    $SkippedOptionalDrivers = 0
+        foreach ($Update in $SearchResult.Updates) {
+            $title = $Update.Title
+            $isDriver = ([int]$Update.Type -eq 2) # 1 = utSoftware, 2 = utDriver
 
-    foreach ($Update in $SearchResult.Updates) {
-        $title = $Update.Title
-        $isDriver = ([int]$Update.Type -eq 2) # 1 = utSoftware, 2 = utDriver
-
-        if ($isDriver) {
-            $isBrowseOnly = $false
-            try { $isBrowseOnly = [bool]$Update.BrowseOnly } catch {}
-            if ($isBrowseOnly) {
-                $SkippedOptionalDrivers++
-                Write-Log "  Skipped optional driver (BrowseOnly=True): $title" "INFO"
-                continue
+            if ($isDriver) {
+                $isBrowseOnly = $false
+                try { $isBrowseOnly = [bool]$Update.BrowseOnly } catch {}
+                if ($isBrowseOnly) {
+                    $SkippedOptionalDrivers++
+                    Write-Log "  Skipped optional driver (BrowseOnly=True): $title" "INFO"
+                    continue
+                }
             }
+
+            $kbIds = @()
+            try {
+                foreach ($kb in $Update.KBArticleIDs) { $kbIds += "KB$kb" }
+            } catch {}
+            $kbSuffix = if ($kbIds.Count -gt 0) { " [$($kbIds -join ', ')]" } else { "" }
+
+            $typePrefix = if ($isDriver) { "[Driver/Firmware] " } else { "" }
+            Write-Log "  Available: $typePrefix$title$kbSuffix" "INFO"
+            Write-Host "  - $typePrefix$title$kbSuffix" -ForegroundColor Gray
+            if (-not $Update.EulaAccepted) { $Update.AcceptEula() }
+            $UpdatesToInstall.Add($Update) | Out-Null
+            $QueuedTitles += "$typePrefix$title$kbSuffix"
         }
 
-        $kbIds = @()
-        try {
-            foreach ($kb in $Update.KBArticleIDs) { $kbIds += "KB$kb" }
-        } catch {}
-        $kbSuffix = if ($kbIds.Count -gt 0) { " [$($kbIds -join ', ')]" } else { "" }
+        if ($SkippedOptionalDrivers -gt 0) {
+            Write-Log "Skipped $SkippedOptionalDrivers optional (BrowseOnly) driver update(s)." "INFO"
+        }
 
-        $typePrefix = if ($isDriver) { "[Driver/Firmware] " } else { "" }
-        Write-Log "  Available: $typePrefix$title$kbSuffix" "INFO"
-        Write-Host "  - $typePrefix$title$kbSuffix" -ForegroundColor Gray
-        if (-not $Update.EulaAccepted) { $Update.AcceptEula() }
-        $UpdatesToInstall.Add($Update) | Out-Null
-        $QueuedTitles += "$typePrefix$title$kbSuffix"
-    }
-
-    if ($SkippedOptionalDrivers -gt 0) {
-        Write-Log "Skipped $SkippedOptionalDrivers optional (BrowseOnly) driver update(s)." "INFO"
-    }
-
-    if ($UpdatesToInstall.Count -eq 0) {
-        Write-Log "System is up to date ($SkippedOptionalDrivers optional driver(s) skipped)." "INFO"
-        Write-Host " -> System is up to date." -ForegroundColor Green
-        return
-    }
-
-    Write-Log "Downloading $($UpdatesToInstall.Count) update(s)..." "INFO"
-    Write-Host "Downloading $($UpdatesToInstall.Count) update(s)..." -ForegroundColor Cyan
-    $Downloader = $UpdateSession.CreateUpdateDownloader()
-    $Downloader.Updates = $UpdatesToInstall
-    $Downloader.Download() | Out-Null
-
-    Write-Log "Installing $($UpdatesToInstall.Count) update(s)..." "INFO"
-    Write-Host "Installing $($UpdatesToInstall.Count) update(s)..." -ForegroundColor Cyan
-    $Installer = $UpdateSession.CreateUpdateInstaller()
-    $Installer.Updates = $UpdatesToInstall
-    $Result = $Installer.Install()
-
-    if ($Result.RebootRequired) {
-        $Global:RebootReasons += "Windows Update requires a reboot"
-        Write-Log "Windows Update indicated a reboot is required." "WARNING"
-    }
-
-    $wuResultNames = @{ 0 = "NotStarted"; 1 = "InProgress"; 2 = "Succeeded"; 3 = "SucceededWithErrors"; 4 = "Failed"; 5 = "Aborted" }
-    $installedCount = 0
-    $failedCount = 0
-
-    for ($i = 0; $i -lt $UpdatesToInstall.Count; $i++) {
-        $itemRes = $Result.GetUpdateResult($i)
-        $itemCode = [int]$itemRes.ResultCode
-        $itemHrHex = "0x$(([int]$itemRes.HResult).ToString('X8'))"
-        $itemLabel = if ($wuResultNames.ContainsKey($itemCode)) { $wuResultNames[$itemCode] } else { "Code $itemCode" }
-        $uTitle = $QueuedTitles[$i]
-
-        if ($itemCode -eq 2) {
-            $installedCount++
-            Write-Log "  Installed: $uTitle" "SUCCESS"
-            if ($uTitle -match 'KB2267602') {
-                $Global:DefenderUpdatedByWu = $true
+        if ($UpdatesToInstall.Count -eq 0) {
+            Write-Log "No required updates queued via WUA COM ($SkippedOptionalDrivers optional driver(s) skipped)." "INFO"
+            if (-not $Plan.WuLatestPreview) {
+                Write-Host " -> System is up to date." -ForegroundColor Green
+                return
             }
         } else {
-            $failedCount++
-            Write-Log "  Failed ($itemLabel, HResult: $itemHrHex): $uTitle" "WARNING"
+            Write-Log "Downloading $($UpdatesToInstall.Count) update(s)..." "INFO"
+            Write-Host "Downloading $($UpdatesToInstall.Count) update(s)..." -ForegroundColor Cyan
+            $Downloader = $UpdateSession.CreateUpdateDownloader()
+            $Downloader.Updates = $UpdatesToInstall
+            $Downloader.Download() | Out-Null
+
+            Write-Log "Installing $($UpdatesToInstall.Count) update(s)..." "INFO"
+            Write-Host "Installing $($UpdatesToInstall.Count) update(s)..." -ForegroundColor Cyan
+            $Installer = $UpdateSession.CreateUpdateInstaller()
+            $Installer.Updates = $UpdatesToInstall
+            $Result = $Installer.Install()
+
+            if ($Result.RebootRequired) {
+                $wuaRebootRequired = $true
+                $Global:RebootReasons += "Windows Update requires a reboot"
+                Write-Log "Windows Update indicated a reboot is required." "WARNING"
+            }
+
+            $wuResultNames = @{ 0 = "NotStarted"; 1 = "InProgress"; 2 = "Succeeded"; 3 = "SucceededWithErrors"; 4 = "Failed"; 5 = "Aborted" }
+
+            for ($i = 0; $i -lt $UpdatesToInstall.Count; $i++) {
+                $itemRes = $Result.GetUpdateResult($i)
+                $itemCode = [int]$itemRes.ResultCode
+                $itemHrHex = "0x$(([int]$itemRes.HResult).ToString('X8'))"
+                $itemLabel = if ($wuResultNames.ContainsKey($itemCode)) { $wuResultNames[$itemCode] } else { "Code $itemCode" }
+                $uTitle = $QueuedTitles[$i]
+
+                if ($itemCode -eq 2) {
+                    $wuaInstalledCount++
+                    Write-Log "  Installed: $uTitle" "SUCCESS"
+                    if ($uTitle -match 'KB2267602') {
+                        $Global:DefenderUpdatedByWu = $true
+                    }
+                } else {
+                    $wuaFailedCount++
+                    Write-Log "  Failed ($itemLabel, HResult: $itemHrHex): $uTitle" "WARNING"
+                }
+            }
+
+            if ($Result.ResultCode -eq 2) {
+                $SuccessMsg = "Successfully installed $wuaInstalledCount update(s) via WUA COM."
+                Write-Log $SuccessMsg "SUCCESS"
+                Write-Host " -> $SuccessMsg" -ForegroundColor Green
+            } elseif ($Result.ResultCode -eq 3) {
+                $WarnMsg = "Windows Update completed with partial errors ($wuaInstalledCount succeeded, $wuaFailedCount failed)."
+                Write-Log $WarnMsg "WARNING"
+                Write-Host " -> Warning: $WarnMsg Check log for per-update HResults." -ForegroundColor Yellow
+                $Global:CurrentTaskStatus = "Warning"
+            } else {
+                throw "Windows Update failed with Result Code $($Result.ResultCode) ($wuaInstalledCount succeeded, $wuaFailedCount failed)."
+            }
         }
     }
 
-    if ($Result.ResultCode -eq 2) {
-        $SuccessMsg = "Successfully installed $installedCount update(s)."
-        Write-Log $SuccessMsg "SUCCESS"
-        Write-Host " -> $SuccessMsg" -ForegroundColor Green
-    } elseif ($Result.ResultCode -eq 3) {
-        $WarnMsg = "Windows Update completed with partial errors ($installedCount succeeded, $failedCount failed)."
-        Write-Log $WarnMsg "WARNING"
-        Write-Host " -> Warning: $WarnMsg Check log for per-update HResults." -ForegroundColor Yellow
-        $Global:CurrentTaskStatus = "Warning"
-    } else {
-        throw "Windows Update failed with Result Code $($Result.ResultCode) ($installedCount succeeded, $failedCount failed)."
+    # 6. Optional pass: Opt into "Get the latest updates as soon as they're available" + UsoClient interactive scan
+    if ($Plan.WuLatestPreview) {
+        $ciRes = Enable-WindowsContinuousInnovation
+        if ($ciRes.PolicyBlocked) {
+            Write-Log "Continuous Innovation opt-in skipped: $($ciRes.Reason)." "INFO"
+        } elseif ($ciRes.Enabled -and $ciRes.Changed) {
+            Write-Log "Enabled Windows setting 'Get the latest updates as soon as they're available' (IsContinuousInnovationOptedIn=1)." "INFO"
+            Write-Host " -> Enabled 'Get the latest updates as soon as they're available'." -ForegroundColor Cyan
+        } elseif ($ciRes.Enabled) {
+            Write-Log "Windows setting 'Get the latest updates as soon as they're available' is already active." "INFO"
+        } else {
+            Write-Log "Could not enable Continuous Innovation opt-in ($($ciRes.ErrorMessage)); continuing with Update Orchestrator scan." "WARNING"
+        }
+
+        if ($wuaRebootRequired) {
+            Write-Log "Skipping Update Orchestrator interactive pass because WUA COM already queued a reboot." "INFO"
+            Write-Host " -> Skipping latest/preview orchestrator pass until after pending reboot." -ForegroundColor Yellow
+        } else {
+            $usoRes = Invoke-UsoInteractiveUpdatePass
+            if (-not $usoRes.Supported) {
+                Write-Log "Update Orchestrator pass skipped ($($usoRes.ErrorMessage))." "INFO"
+            } elseif (-not [string]::IsNullOrWhiteSpace($usoRes.ErrorMessage)) {
+                Write-Log "Update Orchestrator interactive scan failed ($($usoRes.ErrorMessage))." "WARNING"
+                Write-Host " -> Warning: Update Orchestrator scan failed ($($usoRes.ErrorMessage))." -ForegroundColor Yellow
+                $Global:CurrentTaskStatus = "Warning"
+            } else {
+                foreach ($uTitle in @($usoRes.InstalledTitles)) {
+                    if ($uTitle -match 'KB2267602') {
+                        $Global:DefenderUpdatedByWu = $true
+                    }
+                }
+                if ($usoRes.RebootRequired -and ($Global:RebootReasons -notcontains "Windows Update requires a reboot")) {
+                    $Global:RebootReasons += "Windows Update requires a reboot"
+                    Write-Log "Windows Update Orchestrator indicated a reboot is required." "WARNING"
+                }
+
+                $usoInst = @($usoRes.InstalledTitles).Count
+                $usoFail = @($usoRes.FailedTitles).Count
+
+                if ($usoRes.TimedOut) {
+                    $tMsg = "Update Orchestrator pass timed out while updates were still in progress ($usoInst installed, $usoFail failed so far). Check Settings > Windows Update."
+                    Write-Log $tMsg "WARNING"
+                    Write-Host " -> Warning: $tMsg" -ForegroundColor Yellow
+                    $Global:CurrentTaskStatus = "Warning"
+                } elseif ($usoFail -gt 0) {
+                    $fMsg = "Update Orchestrator finished with errors ($usoInst installed, $usoFail failed)."
+                    Write-Log $fMsg "WARNING"
+                    Write-Host " -> Warning: $fMsg" -ForegroundColor Yellow
+                    $Global:CurrentTaskStatus = "Warning"
+                } elseif ($usoInst -gt 0) {
+                    $sMsg = "Successfully installed $usoInst latest/preview update(s) via Update Orchestrator."
+                    Write-Log $sMsg "SUCCESS"
+                    Write-Host " -> $sMsg" -ForegroundColor Green
+                } elseif ($usoRes.FoundNotAutoStarted) {
+                    $nMsg = "Update Orchestrator detected $($usoRes.FoundCount) optional update(s) that did not auto-download (may require manual approval in Settings > Windows Update)."
+                    Write-Log $nMsg "INFO"
+                    Write-Host " -> Note: $nMsg" -ForegroundColor Yellow
+                } else {
+                    Write-Log "No additional latest/preview updates found via Update Orchestrator." "INFO"
+                    if ($wuaInstalledCount -eq 0 -and $wuaFailedCount -eq 0) {
+                        Write-Host " -> System is up to date." -ForegroundColor Green
+                    }
+                }
+            }
+        }
     }
 }
 }
