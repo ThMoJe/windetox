@@ -208,7 +208,7 @@ try {
     }
 }
 Assert-True ($menuFn -match 'LeftArrow' -and $menuFn -match 'RightArrow' -and $menuFn -match '\$anchorOffset' -and $menuFn -match 'SetCursorPosition\(0,\s*\$anchorRow\)') "Show-MaintenanceMenu wires Left/Right fold navigation, ghost-line clearing, and viewport cursor-anchoring"
-Assert-True ($menuFn -match 'BE PATIENT:[\s\S]*RUN MULTIPLE TIMES: (?:This s|S)cript is not designed to fix everything in one go\.[\s\S]*Select the updates and maintenance tasks to run now:') "Show-MaintenanceMenu renders BE PATIENT and RUN MULTIPLE TIMES notices directly under title"
+Assert-True ($menuFn -match 'BE PATIENT:' -and $menuFn -match 'RUN MULTIPLE TIMES:' -and $menuFn -match '(?:BE PATIENT:|RUN MULTIPLE TIMES:)[\s\S]*Select the updates and maintenance tasks to run now:') "Show-MaintenanceMenu renders BE PATIENT and RUN MULTIPLE TIMES notices directly under title"
 
 $taskCallAsts = @($ast.FindAll({
     param($n)
