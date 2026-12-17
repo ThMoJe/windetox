@@ -2475,7 +2475,7 @@ function Get-LocalUserProfileRoots {
         }
     }
 
-    return $results.ToArray()
+    return @($results)
 }
 
 function Build-MultiProfileTempSweepTargets {

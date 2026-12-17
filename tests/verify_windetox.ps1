@@ -498,6 +498,9 @@ try {
         [PSCustomObject]@{ ProfilePath = $profAlice.ToUpperInvariant(); ProfileName = "ALICE"; IsActiveUser = $true },
         [PSCustomObject]@{ ProfilePath = $profEntra; ProfileName = "EntraBob"; IsActiveUser = $false }
     )
+    $liveProfiles = @(Get-LocalUserProfileRoots)
+    Assert-True ($liveProfiles.Count -ge 1) "Get-LocalUserProfileRoots returns at least 1 profile cleanly in $($PSVersionTable.PSEdition) $($PSVersionTable.PSVersion)"
+
     $builtTargets = @(Build-MultiProfileTempSweepTargets `
         -Profiles $mockProfs `
         -CurrentEnvTemp (Join-Path $profAlice "AppData\Local\Temp") `
