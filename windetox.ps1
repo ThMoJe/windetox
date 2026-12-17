@@ -104,6 +104,7 @@ if ([string]::IsNullOrWhiteSpace($PSCommandPath) -and [string]::IsNullOrWhiteSpa
 # WINDETOX SETUP & VARIABLES
 # ---------------------------------------------------------------------------
 $ErrorActionPreference = "Stop"
+$ProgressPreference    = "SilentlyContinue"
 $ScriptPath = $PSScriptRoot
 if (-not $ScriptPath) { $ScriptPath = Split-Path -Parent $MyInvocation.MyCommand.Path }
 $LogFileResolution = $null

@@ -684,6 +684,7 @@ $simTokens = $null
 $simErrors = $null
 $null = [System.Management.Automation.Language.Parser]::ParseInput($simStamped, [ref]$simTokens, [ref]$simErrors)
 Assert-True (($simErrors.Count -eq 0) -and ($simStamped -match '(?m)^\$ScriptVersion\s*=\s*"v2026\.12\.14"\r?$')) "Simulated CalVer version stamp produces valid PowerShell AST with stamped version"
+Assert-True ($rawScript -match '\$ProgressPreference\s*=\s*"SilentlyContinue"') "Script suppresses native PowerShell progress bars globally so failed CIM cmdlets cannot corrupt terminal output"
 Assert-True ($rawScript -match 'Write-Host "WinDetox\$VersionBadge" -ForegroundColor Cyan -NoNewline' -and $rawScript -match ' - Update & Maintenance Script for Windows 11' -and $rawScript -notmatch '\$BannerBorder') "Startup header renders on a single compact line (keeping PowerShell runtime in window title only)"
 
 # 9b. Verify Items A-H wiring invariants in windetox.ps1
