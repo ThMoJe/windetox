@@ -1449,9 +1449,9 @@ function Show-MaintenanceMenu {
     $cursorKey  = $rows[0].Key
     $statusNote = ""
 
-    Write-Host ""
-    Write-Host "Select the updates and maintenance tasks to run now:" -ForegroundColor Cyan
     Write-Host "BE PATIENT: Some tasks can take hours. If truly stuck, just reboot and run WinDetox again." -ForegroundColor Yellow
+    Write-Host "RUN MULTIPLE TIMES: Script is not designed to fix everything in one go. Keep running it again and again until you're in the green." -ForegroundColor Yellow
+    Write-Host "Select the updates and maintenance tasks to run now:" -ForegroundColor Cyan
     Write-Host "Use " -NoNewline
     Write-Host "Up/Down" -ForegroundColor Yellow -NoNewline
     Write-Host " move, " -NoNewline
@@ -4179,6 +4179,53 @@ function Invoke-UsoInteractiveUpdatePass {
     }
 }
 
+function Test-IsWinSxsComponentError {
+    param (
+        [string]$HResultHex = ""
+    )
+
+    if ([string]::IsNullOrWhiteSpace($HResultHex)) { return $false }
+    $norm = $HResultHex.Trim().ToUpperInvariant()
+    return ($norm -in @(
+        "0X800736B3", # ERROR_SXS_ASSEMBLY_MISSING / NOT_FOUND
+        "0X80073712", # ERROR_SXS_COMPONENT_STORE_CORRUPT
+        "0X80073701", # ERROR_SXS_ASSEMBLY_MISSING
+        "0X800F081F", # CBS_E_SOURCE_MISSING
+        "0X800F0984", # PSFX_E_MATCHING_BINARY_MISSING
+        "0X800F0988", # PSFX_E_INVALID_DELTA_COMBINATION
+        "0X800F0831"  # CBS_E_STORE_CORRUPTION
+    ))
+}
+
+function Resolve-WindowsUpdatePostUsoOutcome {
+    param (
+        [string]$WuaHardFailError = "",
+        [int]$WuaInstalledCount   = 0,
+        [int]$WuaFailedCount      = 0,
+        [int]$UsoInstalledCount   = 0
+    )
+
+    if ([string]::IsNullOrWhiteSpace($WuaHardFailError)) {
+        return [PSCustomObject]@{
+            Action  = "None"
+            Message = ""
+        }
+    }
+
+    $totalInstalled = $WuaInstalledCount + $UsoInstalledCount
+    if ($totalInstalled -gt 0) {
+        return [PSCustomObject]@{
+            Action  = "DowngradeToWarning"
+            Message = "Windows Update finished with partial recovery ($totalInstalled update(s) installed/staged across WUA + Update Orchestrator; $WuaFailedCount WUA package(s) failed)."
+        }
+    }
+
+    return [PSCustomObject]@{
+        Action  = "ThrowFailed"
+        Message = $WuaHardFailError
+    }
+}
+
 # ---------------------------------------------------------------------------
 # WINDETOX HELPER: DISM SOURCE RESOLVER & SYSTEM STATUS CHECKS
 # ---------------------------------------------------------------------------
@@ -6826,6 +6873,8 @@ Invoke-MaintenanceTask -TaskName "Windows Update" -EstTime "5-15 Minutes" -Actio
     $wuaInstalledCount = 0
     $wuaFailedCount = 0
     $wuaRebootRequired = $false
+    $wuaHardFailError = ""
+    $sawWinSxsFailure = $false
 
     if ($SearchResult.Updates.Count -eq 0) {
         Write-Log "No new updates found via WUA COM." "INFO"
@@ -6914,7 +6963,17 @@ Invoke-MaintenanceTask -TaskName "Windows Update" -EstTime "5-15 Minutes" -Actio
                 } else {
                     $wuaFailedCount++
                     Write-Log "  Failed ($itemLabel, HResult: $itemHrHex): $uTitle" "WARNING"
+                    Write-Host "  - Failed ($itemHrHex): $uTitle" -ForegroundColor Yellow
+                    if (Test-IsWinSxsComponentError -HResultHex $itemHrHex) {
+                        $sawWinSxsFailure = $true
+                    }
                 }
+            }
+
+            if ($sawWinSxsFailure) {
+                $sxsHint = "WinSxS component store error detected (such as 0x800736B3); run WinDetox with 'DISM Image Check' and 'System File Checker' (GROUP: System Health) enabled to repair."
+                Write-Log "  Hint: $sxsHint" "WARNING"
+                Write-Host " -> Hint: $sxsHint" -ForegroundColor Yellow
             }
 
             if ($Result.ResultCode -eq 2) {
@@ -6927,12 +6986,20 @@ Invoke-MaintenanceTask -TaskName "Windows Update" -EstTime "5-15 Minutes" -Actio
                 Write-Host " -> Warning: $WarnMsg Check log for per-update HResults." -ForegroundColor Yellow
                 $Global:CurrentTaskStatus = "Warning"
             } else {
-                throw "Windows Update failed with Result Code $($Result.ResultCode) ($wuaInstalledCount succeeded, $wuaFailedCount failed)."
+                $wuaHardFailError = "Windows Update failed with Result Code $($Result.ResultCode) ($wuaInstalledCount succeeded, $wuaFailedCount failed)."
+                if ($Plan.WuLatestPreview) {
+                    Write-Log "$wuaHardFailError Proceeding to Update Orchestrator pass to check for superseding/latest updates..." "WARNING"
+                    Write-Host " -> Warning: $wuaHardFailError Trying Update Orchestrator pass..." -ForegroundColor Yellow
+                    $Global:CurrentTaskStatus = "Warning"
+                } else {
+                    throw $wuaHardFailError
+                }
             }
         }
     }
 
     # 6. Optional pass: Opt into "Get the latest updates as soon as they're available" + UsoClient interactive scan
+    $usoInstalledCount = 0
     if ($Plan.WuLatestPreview) {
         $ciRes = Enable-WindowsContinuousInnovation
         if ($ciRes.PolicyBlocked) {
@@ -6946,8 +7013,11 @@ Invoke-MaintenanceTask -TaskName "Windows Update" -EstTime "5-15 Minutes" -Actio
             Write-Log "Could not enable Continuous Innovation opt-in ($($ciRes.ErrorMessage)); continuing with Update Orchestrator scan." "WARNING"
         }
 
-        if ($wuaRebootRequired) {
-            Write-Log "Skipping Update Orchestrator interactive pass because WUA COM already queued a reboot." "INFO"
+        $servicingPendingNow = $false
+        try { $servicingPendingNow = [bool](Test-IsServicingRebootPending).Pending } catch {}
+
+        if ($wuaRebootRequired -or $servicingPendingNow) {
+            Write-Log "Skipping Update Orchestrator interactive pass because a servicing reboot is already pending." "INFO"
             Write-Host " -> Skipping latest/preview orchestrator pass until after pending reboot." -ForegroundColor Yellow
         } else {
             $usoRes = Invoke-UsoInteractiveUpdatePass
@@ -6970,6 +7040,7 @@ Invoke-MaintenanceTask -TaskName "Windows Update" -EstTime "5-15 Minutes" -Actio
 
                 $usoInst = @($usoRes.InstalledTitles).Count
                 $usoFail = @($usoRes.FailedTitles).Count
+                $usoInstalledCount = $usoInst
 
                 if ($usoRes.TimedOut) {
                     $tMsg = "Update Orchestrator pass timed out while updates were still in progress ($usoInst installed, $usoFail failed so far). Check Settings > Windows Update."
@@ -6997,6 +7068,19 @@ Invoke-MaintenanceTask -TaskName "Windows Update" -EstTime "5-15 Minutes" -Actio
                 }
             }
         }
+    }
+
+    $postUso = Resolve-WindowsUpdatePostUsoOutcome `
+        -WuaHardFailError $wuaHardFailError `
+        -WuaInstalledCount $wuaInstalledCount `
+        -WuaFailedCount $wuaFailedCount `
+        -UsoInstalledCount $usoInstalledCount
+    if ($postUso.Action -eq "DowngradeToWarning") {
+        Write-Log $postUso.Message "WARNING"
+        Write-Host " -> Warning: $($postUso.Message)" -ForegroundColor Yellow
+        $Global:CurrentTaskStatus = "Warning"
+    } elseif ($postUso.Action -eq "ThrowFailed") {
+        throw $postUso.Message
     }
 }
 }

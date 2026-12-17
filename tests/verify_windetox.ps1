@@ -95,7 +95,9 @@ $requiredFunctions = @(
     "Enable-WindowsContinuousInnovation",
     "Resume-WindowsUpdatesIfPaused",
     "Get-UsoInteractiveUpdateEvents",
-    "Invoke-UsoInteractiveUpdatePass"
+    "Invoke-UsoInteractiveUpdatePass",
+    "Test-IsWinSxsComponentError",
+    "Resolve-WindowsUpdatePostUsoOutcome"
 )
 foreach ($fnName in $requiredFunctions) {
     $def = $fnDefs | Where-Object { $_.Name -eq $fnName } | Select-Object -First 1
@@ -160,6 +162,22 @@ try {
     $usoEvTest = @(Get-UsoInteractiveUpdateEvents -Since (Get-Date).AddMinutes(-15))
     Assert-True ($null -ne $usoEvTest) "Get-UsoInteractiveUpdateEvents returns cleanly without ArgumentException in $($PSVersionTable.PSEdition) $($PSVersionTable.PSVersion)"
 
+    # 3b3. Verify Test-IsWinSxsComponentError and Resolve-WindowsUpdatePostUsoOutcome (WUA ResultCode 4 -> USO recovery + cache guard)
+    Assert-True (
+        (Test-IsWinSxsComponentError -HResultHex "0x800736B3") -and
+        (Test-IsWinSxsComponentError -HResultHex "0x800f081f") -and
+        (-not (Test-IsWinSxsComponentError -HResultHex "0x80240016")) -and
+        (-not (Test-IsWinSxsComponentError -HResultHex ""))
+    ) "Test-IsWinSxsComponentError identifies WinSxS/CBS HResults (0x800736B3, 0x800F081F) accurately"
+    $outClean   = Resolve-WindowsUpdatePostUsoOutcome -WuaHardFailError "" -WuaInstalledCount 1 -WuaFailedCount 0 -UsoInstalledCount 0
+    $outPartial = Resolve-WindowsUpdatePostUsoOutcome -WuaHardFailError "Windows Update failed with Result Code 4 (0 succeeded, 1 failed)." -WuaInstalledCount 0 -WuaFailedCount 1 -UsoInstalledCount 1
+    $outFailed  = Resolve-WindowsUpdatePostUsoOutcome -WuaHardFailError "Windows Update failed with Result Code 4 (0 succeeded, 1 failed)." -WuaInstalledCount 0 -WuaFailedCount 1 -UsoInstalledCount 0
+    Assert-True (
+        ($outClean.Action   -eq "None") -and
+        ($outPartial.Action -eq "DowngradeToWarning") -and
+        ($outFailed.Action  -eq "ThrowFailed")
+    ) "Resolve-WindowsUpdatePostUsoOutcome downgrades to Warning when USO/WUA installed >= 1 update and throws Failed when 0 installed"
+
     # 3c. Verify Resume-WindowsUpdatesIfPaused clears UX pause timestamps and UpdatePolicy pause flags
     $wuUxPath  = Join-Path $ciTestRoot "PauseUX"
     $wuPolPath = Join-Path $ciTestRoot "PauseUpdatePolicy"
@@ -190,6 +208,7 @@ try {
     }
 }
 Assert-True ($menuFn -match 'LeftArrow' -and $menuFn -match 'RightArrow' -and $menuFn -match '\$anchorOffset' -and $menuFn -match 'SetCursorPosition\(0,\s*\$anchorRow\)') "Show-MaintenanceMenu wires Left/Right fold navigation, ghost-line clearing, and viewport cursor-anchoring"
+Assert-True ($menuFn -match 'BE PATIENT:[\s\S]*RUN MULTIPLE TIMES: (?:This s|S)cript is not designed to fix everything in one go\.[\s\S]*Select the updates and maintenance tasks to run now:') "Show-MaintenanceMenu renders BE PATIENT and RUN MULTIPLE TIMES notices directly under title"
 
 $taskCallAsts = @($ast.FindAll({
     param($n)
