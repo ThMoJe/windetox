@@ -1449,7 +1449,7 @@ function Show-MaintenanceMenu {
     $cursorKey  = $rows[0].Key
     $statusNote = ""
 
-    Write-Host "RUN MULTIPLE TIMES: Run WinDetox again and again until you're in the green." -ForegroundColor Yellow
+    Write-Host "RUN MULTIPLE TIMES: Run WinDetox again with stuff that fails until you're in the green." -ForegroundColor Yellow
     Write-Host "BE PATIENT: Some tasks can take hours. If truly stuck, just reboot and run WinDetox again." -ForegroundColor Yellow
     Write-Host "Select the updates and maintenance tasks to run now:" -ForegroundColor Cyan
     Write-Host "Use " -NoNewline
