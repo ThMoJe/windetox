@@ -10,6 +10,14 @@
     3. Unattended execution of all selected tasks with zero mid-run prompts and free-space reporting.
     4. WinDetox Maintenance Summary Report (console + log file) followed by Post-Run Additional Maintenance
        (interactive NTFS and DISM repair menus if corruption was found, and Reboot prompt when needed).
+.PARAMETER SkipBootstrap
+    Internal handoff switch used after prerequisite bootstrap completes so WinDetox does not re-run bootstrap checks.
+.PARAMETER SkipPwshHandoff
+    Internal handoff switch used when relaunching under PowerShell 7 so the child process does not re-attempt handoff.
+.PARAMETER LogFilePath
+    Internal handoff path that shares a single log file across UAC elevation and PowerShell 5.1 to PowerShell 7 handoffs.
+.PARAMETER SimulateMissingPrereqs
+    Internal test-only switch ("None", "Pwsh", "Winget", "Both") used to test missing-prerequisite bootstrap prompts.
 .EXAMPLE
     irm "https://windetox.thmoje.com" | iex
     Downloads, SHA-256-verifies, and launches the latest WinDetox release in one command.
@@ -22,6 +30,7 @@
     - Logs: Saved in the same directory as the script (<COMPUTERNAME>_WinDetox_Log_<yyyyMMdd-HHmm>.txt)
     - License: MIT License - Copyright (c) 2026 WinDetox Contributors
 #>
+[CmdletBinding()]
 param (
     [Parameter(DontShow)]
     [switch]$SkipBootstrap,
@@ -94,7 +103,11 @@ if ([string]::IsNullOrWhiteSpace($PSCommandPath) -and [string]::IsNullOrWhiteSpa
         }
 
         Write-Host ("WinDetox: Verified SHA-256 ({0}...) -> Launching..." -f $actualHash.Substring(0, 12)) -ForegroundColor Green
-        try { Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force -ErrorAction SilentlyContinue } catch {}
+        try {
+            Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force -ErrorAction SilentlyContinue
+        } catch {
+            # Group Policy (MachinePolicy/UserPolicy) may override Process scope; continue cleanly.
+        }
         & $targetPath
     }
     return
@@ -112,10 +125,10 @@ if (-not [string]::IsNullOrWhiteSpace($LogFilePath)) {
 } else {
     $LogFile = Join-Path -Path $ScriptPath -ChildPath ("{0}_WinDetox_Log_{1:yyyyMMdd-HHmm}.txt" -f $env:COMPUTERNAME, (Get-Date))
 }
-$Global:Results = @()
+$Global:Results = New-Object System.Collections.Generic.List[object]
 $Global:DismHealthState = $null
-$Global:NtfsRepairQueue = @()
-$Global:RebootReasons = @()
+$Global:NtfsRepairQueue = New-Object System.Collections.Generic.List[object]
+$Global:RebootReasons = New-Object System.Collections.Generic.List[string]
 $Global:DefenderUpdatedByWu = $false
 $Global:WmiRepoInconsistent = $false
 
@@ -128,7 +141,9 @@ function Set-ConsoleWindowTitle {
         if ($host -and $host.UI -and $host.UI.RawUI) {
             $host.UI.RawUI.WindowTitle = $Title
         }
-    } catch {}
+    } catch {
+        # Non-interactive or redirected console hosts may not expose RawUI.WindowTitle.
+    }
 }
 
 function Resolve-WritableLogFilePath {
@@ -144,8 +159,8 @@ function Resolve-WritableLogFilePath {
         $candidates.Add($PreferredDir) | Out-Null
     }
     if ($FallbackDirs -and $FallbackDirs.Count -gt 0) {
-        foreach ($d in $FallbackDirs) {
-            if (-not [string]::IsNullOrWhiteSpace($d)) { $candidates.Add($d) | Out-Null }
+        foreach ($fallbackDir in $FallbackDirs) {
+            if (-not [string]::IsNullOrWhiteSpace($fallbackDir)) { $candidates.Add($fallbackDir) | Out-Null }
         }
     } else {
         if ($env:LOCALAPPDATA) { $candidates.Add((Join-Path -Path $env:LOCALAPPDATA -ChildPath "WinDetox")) | Out-Null }
@@ -153,14 +168,13 @@ function Resolve-WritableLogFilePath {
     }
 
     $seen = @{}
-    $ordered = @()
-    foreach ($dir in $candidates) {
+    $ordered = @(foreach ($dir in $candidates) {
         $key = $dir.TrimEnd('\', '/').ToLowerInvariant()
         if (-not $seen.ContainsKey($key)) {
             $seen[$key] = $true
-            $ordered += $dir
+            $dir
         }
-    }
+    })
 
     $fallbackReason = ""
     $firstDir = if ($ordered.Count -gt 0) { $ordered[0] } else { "" }
@@ -172,8 +186,8 @@ function Resolve-WritableLogFilePath {
                 New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null
             }
             $candidatePath = Join-Path -Path $dir -ChildPath $FileName
-            $fs = New-Object System.IO.FileStream($candidatePath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
-            $fs.Dispose()
+            $probeStream = New-Object System.IO.FileStream($candidatePath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
+            $probeStream.Dispose()
             return [PSCustomObject]@{
                 LogPath        = $candidatePath
                 UsedFallback   = ($i -gt 0)
@@ -232,10 +246,10 @@ function Enter-SingleInstanceLock {
                 ErrorMessage = ""
             }
         } catch [System.UnauthorizedAccessException] {
-            if ($mutex) { try { $mutex.Dispose() } catch {} }
+            if ($mutex) { try { $mutex.Dispose() } catch { <# Best-effort handle disposal. #> } }
             continue
         } catch {
-            if ($mutex) { try { $mutex.Dispose() } catch {} }
+            if ($mutex) { try { $mutex.Dispose() } catch { <# Best-effort handle disposal. #> } }
             if ($fullName -like "Global\*") { continue }
             return [PSCustomObject]@{
                 Acquired     = $true
@@ -259,8 +273,8 @@ function Enter-SingleInstanceLock {
 function Exit-SingleInstanceLock {
     param ([object]$LockState)
     if ($LockState -and $LockState.Mutex) {
-        try { $LockState.Mutex.ReleaseMutex() } catch {}
-        try { $LockState.Mutex.Dispose() } catch {}
+        try { $LockState.Mutex.ReleaseMutex() } catch { <# Best-effort release; mutex may already be unowned. #> }
+        try { $LockState.Mutex.Dispose() } catch { <# Best-effort handle disposal. #> }
         $LockState.Mutex = $null
     }
 }
@@ -275,7 +289,9 @@ function Write-Log {
     try {
         $enc = if ($script:WinDetoxUtf8NoBom) { $script:WinDetoxUtf8NoBom } else { New-Object System.Text.UTF8Encoding($false) }
         [System.IO.File]::AppendAllText($LogFile, ($LogEntry + [Environment]::NewLine), $enc)
-    } catch {}
+    } catch {
+        # Never abort a maintenance task solely because a transient file lock blocked log append.
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -329,13 +345,146 @@ function Invoke-MaintenanceTask {
     $Stopwatch.Stop()
     $Duration = $Stopwatch.Elapsed.ToString("mm\:ss")
     
-    $Global:Results += [PSCustomObject]@{
+    $Global:Results.Add([PSCustomObject]@{
         Task     = $TaskName
         Status   = $Status
         Duration = $Duration
-    }
+    })
 
     Write-Log "Finished Task: $TaskName (Status: $Status, Duration: $Duration)" "INFO"
+}
+
+# ---------------------------------------------------------------------------
+# WINDETOX HELPER: BOUNDED EXTERNAL PROCESS EXECUTION & SAFE CLEANUP
+# ---------------------------------------------------------------------------
+function Close-ManagedProcess {
+    <#
+    .SYNOPSIS
+        Terminates (if still running) and disposes a System.Diagnostics.Process handle safely.
+    #>
+    param (
+        [System.Diagnostics.Process]$Process
+    )
+
+    if ($null -eq $Process) { return }
+    try {
+        if (-not $Process.HasExited) {
+            $Process.Kill()
+        }
+    } catch {
+        # Best-effort termination: process may have exited or already been disposed.
+    }
+    try {
+        $Process.Dispose()
+    } catch {
+        # Best-effort handle disposal.
+    }
+}
+
+function Invoke-BoundedProcess {
+    <#
+    .SYNOPSIS
+        Runs an external process with bounded timeout, async stdout/stderr capture, optional heartbeat, and safe cleanup.
+    #>
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]$FilePath,
+        [string]$Arguments = "",
+        [int]$TimeoutSeconds = 60,
+        [Nullable[datetime]]$Deadline = $null,
+        [int]$PollIntervalMs = 1000,
+        [int]$HeartbeatIntervalSeconds = 0,
+        [scriptblock]$OnHeartbeat = $null,
+        [switch]$CloseStandardInput,
+        [switch]$UseUtf8Output,
+        [switch]$StripNullChars,
+        [hashtable]$EnvironmentVariables = $null
+    )
+
+    $startInfo = New-Object System.Diagnostics.ProcessStartInfo
+    $startInfo.FileName = $FilePath
+    $startInfo.Arguments = $Arguments
+    $startInfo.UseShellExecute = $false
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+    $startInfo.CreateNoWindow = $true
+    if ($CloseStandardInput) {
+        $startInfo.RedirectStandardInput = $true
+    }
+    if ($UseUtf8Output) {
+        $startInfo.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+        $startInfo.StandardErrorEncoding  = [System.Text.Encoding]::UTF8
+    }
+    if ($EnvironmentVariables) {
+        foreach ($envEntry in $EnvironmentVariables.GetEnumerator()) {
+            $startInfo.EnvironmentVariables[[string]$envEntry.Key] = [string]$envEntry.Value
+        }
+    }
+
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo = $startInfo
+    $process.Start() | Out-Null
+
+    if ($CloseStandardInput) {
+        try {
+            $process.StandardInput.Close()
+        } catch {
+            # Best-effort stdin close so child stubs do not block waiting for interactive input.
+        }
+    }
+
+    $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+    $stderrTask = $process.StandardError.ReadToEndAsync()
+    $stopwatch  = [System.Diagnostics.Stopwatch]::StartNew()
+    $nextBeat   = if ($HeartbeatIntervalSeconds -gt 0) { $HeartbeatIntervalSeconds } else { 0 }
+    $timedOut   = $false
+    $stdoutText = ""
+    $stderrText = ""
+    $exitCode   = -1
+
+    try {
+        while (-not $process.WaitForExit($PollIntervalMs)) {
+            $pastDeadline = if ($null -ne $Deadline) {
+                (Get-Date) -ge $Deadline
+            } else {
+                $stopwatch.Elapsed.TotalSeconds -ge $TimeoutSeconds
+            }
+            if ($pastDeadline) {
+                $timedOut = $true
+                try {
+                    $process.Kill()
+                } catch {
+                    # Process may have exited between WaitForExit and Kill.
+                }
+                break
+            }
+            if ($nextBeat -gt 0 -and $OnHeartbeat -and ($stopwatch.Elapsed.TotalSeconds -ge $nextBeat)) {
+                & $OnHeartbeat $stopwatch.Elapsed
+                $nextBeat += $HeartbeatIntervalSeconds
+            }
+        }
+
+        if (-not $timedOut) {
+            $stdoutText = if ($stdoutTask.Wait(5000)) { $stdoutTask.GetAwaiter().GetResult() } else { "" }
+            $stderrText = if ($stderrTask.Wait(5000)) { $stderrTask.GetAwaiter().GetResult() } else { "" }
+            if ($StripNullChars) {
+                $stdoutText = $stdoutText -replace "`0", ""
+                $stderrText = $stderrText -replace "`0", ""
+            }
+            $exitCode = [int]$process.ExitCode
+        }
+    } finally {
+        $stopwatch.Stop()
+        Close-ManagedProcess -Process $process
+    }
+
+    return [PSCustomObject]@{
+        TimedOut       = $timedOut
+        ExitCode       = $exitCode
+        StdOut         = $stdoutText
+        StdErr         = $stderrText
+        ElapsedSeconds = [int]$stopwatch.Elapsed.TotalSeconds
+    }
 }
 
 # ---------------------------------------------------------------------------
@@ -351,113 +500,87 @@ function Get-WingetUpgradeSnapshot {
     )
 
     $scopeArg = if ($Scope -ne "all") { " --scope $Scope" } else { "" }
-
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $WingetPath
-    $psi.Arguments = "upgrade --include-unknown$scopeArg --accept-source-agreements --disable-interactivity"
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.CreateNoWindow = $true
-    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
-
-    $proc = New-Object System.Diagnostics.Process
-    $proc.StartInfo = $psi
-    $proc.Start() | Out-Null
-
-    $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
-    $stderrTask = $proc.StandardError.ReadToEndAsync()
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $nextHeartbeatSec = 30
-    $timedOut = $false
-    $stdout = ""
-    $stderr = ""
-    $exitCode = -1
-
-    try {
-        while (-not $proc.WaitForExit(1000)) {
-            if ($sw.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
-                $timedOut = $true
-                try { $proc.Kill() } catch {}
-                break
-            }
-            if ($sw.Elapsed.TotalSeconds -ge $nextHeartbeatSec) {
-                Write-Host (" -> Still querying Winget upgrade catalog ({0}s elapsed)..." -f [int]$sw.Elapsed.TotalSeconds) -ForegroundColor Gray
-                $nextHeartbeatSec += 30
-            }
+    $procParams = @{
+        FilePath                 = $WingetPath
+        Arguments                = "upgrade --include-unknown$scopeArg --accept-source-agreements --disable-interactivity"
+        TimeoutSeconds           = $TimeoutSeconds
+        UseUtf8Output            = $true
+        HeartbeatIntervalSeconds = 30
+        OnHeartbeat              = {
+            param($elapsed)
+            Write-Host (" -> Still querying Winget upgrade catalog ({0}s elapsed)..." -f [int]$elapsed.TotalSeconds) -ForegroundColor Gray
         }
+    }
+    $run = Invoke-BoundedProcess @procParams
 
-        if ($timedOut) {
-            return [PSCustomObject]@{
-                ExitCode = -1
-                TimedOut = $true
-                Packages = @()
-                Notices  = @()
-                StdErr   = "Timed out after $TimeoutSeconds seconds."
-            }
+    if ($run.TimedOut) {
+        return [PSCustomObject]@{
+            ExitCode = -1
+            TimedOut = $true
+            Packages = @()
+            Notices  = @()
+            StdErr   = "Timed out after $TimeoutSeconds seconds."
         }
-
-        $stdout = if ($stdoutTask.Wait(5000)) { $stdoutTask.GetAwaiter().GetResult() } else { "" }
-        $stderr = if ($stderrTask.Wait(5000)) { $stderrTask.GetAwaiter().GetResult() } else { "" }
-        $exitCode = [int]$proc.ExitCode
-    } finally {
-        $sw.Stop()
-        $proc.Dispose()
     }
 
-    $cleanLines = @()
-    foreach ($rawLine in ($stdout -split "`r?`n")) {
+    $stdout   = $run.StdOut
+    $stderr   = $run.StdErr
+    $exitCode = $run.ExitCode
+
+    $cleanLines = @(foreach ($rawLine in ($stdout -split "`r?`n")) {
         $line = ($rawLine -split "`r")[-1]
         $line = [regex]::Replace($line, "\x1B\[[0-9;]*[A-Za-z]", "").TrimEnd()
         if ($line -match '^\s*[-\\|/]\s*$') { continue }
-        $cleanLines += $line
-    }
+        $line
+    })
 
-    $packages = @()
-    $notices = @()
-    $sepIndex = -1
-    for ($i = 0; $i -lt $cleanLines.Count; $i++) {
-        if ($cleanLines[$i] -match '^-{10,}$') {
-            $sepIndex = $i
-            break
+    $packages   = New-Object System.Collections.Generic.List[object]
+    $notices    = New-Object System.Collections.Generic.List[string]
+    $tableState = "BeforeHeader"
+
+    # winget upgrade prints a header + dashed separator (----), then package rows, then footer sentences.
+    foreach ($line in $cleanLines) {
+        $trimmed = $line.Trim()
+        if ($trimmed -match 'pins|explicit targeting') {
+            $notices.Add($trimmed)
         }
-    }
 
-    if ($sepIndex -ge 0) {
-        for ($j = $sepIndex + 1; $j -lt $cleanLines.Count; $j++) {
-            $row = $cleanLines[$j].Trim()
-            if ([string]::IsNullOrWhiteSpace($row)) { break }
-            if ($row -match '\.$') { break }
+        if ($tableState -eq "BeforeHeader") {
+            if ($line -match '^-{10,}$') {
+                $tableState = "InTable"
+            }
+            continue
+        }
 
-            if ($row -match '^(?<Name>.+?)\s+(?<Id>\S+)\s+(?<Version>(?:[<>]=?\s+)?\S+)\s+(?<Available>\S+)\s+(?<Source>\S+)$') {
-                $src = $Matches['Source']
-                if ($src -match '[.,;:]$') { break }
-                $packages += [PSCustomObject]@{
+        if ($tableState -eq "InTable") {
+            if ([string]::IsNullOrWhiteSpace($trimmed) -or ($trimmed -match '\.$')) {
+                $tableState = "AfterTable"
+                continue
+            }
+            if ($trimmed -match '^(?<Name>.+?)\s+(?<Id>\S+)\s+(?<Version>(?:[<>]=?\s+)?\S+)\s+(?<Available>\S+)\s+(?<Source>\S+)$') {
+                $sourceName = $Matches['Source']
+                if ($sourceName -match '[.,;:]$') {
+                    $tableState = "AfterTable"
+                    continue
+                }
+                $packages.Add([PSCustomObject]@{
                     Name      = $Matches['Name'].Trim()
                     Id        = $Matches['Id'].Trim()
                     Version   = $Matches['Version'].Trim()
                     Available = $Matches['Available'].Trim()
-                    Source    = $src.Trim()
-                }
+                    Source    = $sourceName.Trim()
+                })
             } else {
-                break
+                $tableState = "AfterTable"
             }
-        }
-    }
-
-    foreach ($line in $cleanLines) {
-        $trimmed = $line.Trim()
-        if ($trimmed -match 'pins|explicit targeting') {
-            $notices += $trimmed
         }
     }
 
     return [PSCustomObject]@{
         ExitCode = $exitCode
         TimedOut = $false
-        Packages = $packages
-        Notices  = $notices
+        Packages = @($packages.ToArray())
+        Notices  = @($notices.ToArray())
         StdErr   = if ($stderr) { $stderr.Trim() } else { "" }
     }
 }
@@ -502,58 +625,35 @@ function Invoke-WingetSourceRefresh {
         }
     }
 
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $WingetPath
-    $psi.Arguments = $refreshArgs
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.CreateNoWindow = $true
-    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
-
-    $proc = New-Object System.Diagnostics.Process
-    $proc.StartInfo = $psi
-    $proc.Start() | Out-Null
-
-    $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
-    $stderrTask = $proc.StandardError.ReadToEndAsync()
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $timedOut = $false
-
-    try {
-        while (-not $proc.WaitForExit(1000)) {
-            if ($sw.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
-                $timedOut = $true
-                try { $proc.Kill() } catch {}
-                break
-            }
-        }
-        if ($timedOut) {
-            return [PSCustomObject]@{
-                Success          = $false
-                TimedOut         = $true
-                ExitCode         = -1
-                StdErr           = "winget source update timed out after $TimeoutSeconds seconds."
-                SkippedAsWarning = $false
-            }
-        }
-        $null = if ($stdoutTask.Wait(5000)) { $stdoutTask.GetAwaiter().GetResult() } else { "" }
-        $stderrText = if ($stderrTask.Wait(5000)) { $stderrTask.GetAwaiter().GetResult() } else { "" }
+    $run = Invoke-BoundedProcess -FilePath $WingetPath -Arguments $refreshArgs -TimeoutSeconds $TimeoutSeconds -UseUtf8Output
+    if ($run.TimedOut) {
         return [PSCustomObject]@{
-            Success          = ([int]$proc.ExitCode -eq 0)
-            TimedOut         = $false
-            ExitCode         = [int]$proc.ExitCode
-            StdErr           = if ($stderrText) { $stderrText.Trim() } else { "" }
+            Success          = $false
+            TimedOut         = $true
+            ExitCode         = -1
+            StdErr           = "winget source update timed out after $TimeoutSeconds seconds."
             SkippedAsWarning = $false
         }
-    } finally {
-        $sw.Stop()
-        $proc.Dispose()
+    }
+    return [PSCustomObject]@{
+        Success          = ($run.ExitCode -eq 0)
+        TimedOut         = $false
+        ExitCode         = $run.ExitCode
+        StdErr           = if ($run.StdErr) { $run.StdErr.Trim() } else { "" }
+        SkippedAsWarning = $false
     }
 }
 
 function New-WingetUserRunnerScript {
+    <#
+    .SYNOPSIS
+        Generates a temporary non-elevated PowerShell helper script for Schedule.Service (RunLevel: Limited).
+    .DESCRIPTION
+        Windows Task Scheduler executes user-scope WinGet under the interactive standard-user token while
+        WinDetox runs elevated. This helper captures UTF-8 stdout/stderr, strips ANSI spinner noise, and
+        writes an exit-code file back to the elevated parent. Uses a literal single-quoted here-string
+        template so no backtick escaping is needed.
+    #>
     param (
         [Parameter(Mandatory = $true)]
         [string]$WingetPath,
@@ -570,68 +670,68 @@ function New-WingetUserRunnerScript {
     $escOut    = $OutLogPath.Replace("'", "''")
     $escExit   = $ExitCodePath.Replace("'", "''")
 
-    return @"
-`$ErrorActionPreference = 'Continue'
+    $template = @'
+$ErrorActionPreference = 'Continue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-`$wingetPath = '$escWinget'
-`$wingetArgs = '$escArgs'
-`$outPath    = '$escOut'
-`$exitPath   = '$escExit'
-`$exitCode   = -1
+$wingetPath = '__WINGET_PATH__'
+$wingetArgs = '__WINGET_ARGS__'
+$outPath    = '__OUT_LOG_PATH__'
+$exitPath   = '__EXIT_CODE_PATH__'
+$exitCode   = -1
 
 try {
-    `$psi = New-Object System.Diagnostics.ProcessStartInfo
-    `$psi.FileName = `$wingetPath
-    `$psi.Arguments = `$wingetArgs
-    `$psi.UseShellExecute = `$false
-    `$psi.RedirectStandardOutput = `$true
-    `$psi.RedirectStandardError = `$true
-    `$psi.CreateNoWindow = `$true
-    `$psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-    `$psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $wingetPath
+    $psi.Arguments = $wingetArgs
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
 
-    `$proc = New-Object System.Diagnostics.Process
-    `$proc.StartInfo = `$psi
-    `$proc.Start() | Out-Null
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    $proc.Start() | Out-Null
 
-    `$stderrTask = `$proc.StandardError.ReadToEndAsync()
-    `$utf8NoBom = New-Object System.Text.UTF8Encoding(`$false)
-    `$fs = New-Object System.IO.FileStream(`$outPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
-    `$sw = New-Object System.IO.StreamWriter(`$fs, `$utf8NoBom)
-    `$sw.AutoFlush = `$true
+    $stderrTask = $proc.StandardError.ReadToEndAsync()
+    $utf8NoBom  = New-Object System.Text.UTF8Encoding($false)
+    $fileStream = New-Object System.IO.FileStream($outPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
+    $writer     = New-Object System.IO.StreamWriter($fileStream, $utf8NoBom)
+    $writer.AutoFlush = $true
 
     try {
-        while (`$null -ne (`$rawLine = `$proc.StandardOutput.ReadLine())) {
-            `$line = (`$rawLine -split "``r")[-1]
-            `$line = [regex]::Replace(`$line, "\x1B\[[0-9;]*[A-Za-z]", "").TrimEnd()
-            if ([string]::IsNullOrWhiteSpace(`$line)) { continue }
-            if (`$line -match '^\s*[-\\|/]\s*$') { continue }
-            `$sw.WriteLine(`$line)
+        while ($null -ne ($rawLine = $proc.StandardOutput.ReadLine())) {
+            $line = ($rawLine -split "`r")[-1]
+            $line = [regex]::Replace($line, "\x1B\[[0-9;]*[A-Za-z]", "").TrimEnd()
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            if ($line -match '^\s*[-\\|/]\s*$') { continue }
+            $writer.WriteLine($line)
         }
-        `$proc.WaitForExit()
-        `$stderrText = `$stderrTask.GetAwaiter().GetResult()
-        if (-not [string]::IsNullOrWhiteSpace(`$stderrText)) {
-            foreach (`$eLine in (`$stderrText -split "``r?``n")) {
-                if (-not [string]::IsNullOrWhiteSpace(`$eLine)) {
-                    `$sw.WriteLine("[STDERR] " + `$eLine.Trim())
+        $proc.WaitForExit()
+        $stderrText = $stderrTask.GetAwaiter().GetResult()
+        if (-not [string]::IsNullOrWhiteSpace($stderrText)) {
+            foreach ($errLine in ($stderrText -split "`r?`n")) {
+                if (-not [string]::IsNullOrWhiteSpace($errLine)) {
+                    $writer.WriteLine("[STDERR] " + $errLine.Trim())
                 }
             }
         }
-        `$exitCode = [int]`$proc.ExitCode
+        $exitCode = [int]$proc.ExitCode
     } finally {
-        `$sw.Dispose()
-        `$fs.Dispose()
-        `$proc.Dispose()
+        $writer.Dispose()
+        $fileStream.Dispose()
+        $proc.Dispose()
     }
 } catch {
-    try {
-        Add-Content -Path `$outPath -Value ("[RUNNER ERROR] " + `$_.Exception.Message) -Encoding UTF8 -ErrorAction SilentlyContinue
-    } catch {}
-    `$exitCode = -1
+    Add-Content -Path $outPath -Value ("[RUNNER ERROR] " + $_.Exception.Message) -Encoding UTF8 -ErrorAction SilentlyContinue
+    $exitCode = -1
 } finally {
-    Set-Content -Path `$exitPath -Value ([string]`$exitCode) -Encoding ASCII -Force -ErrorAction SilentlyContinue
+    Set-Content -Path $exitPath -Value ([string]$exitCode) -Encoding ASCII -Force -ErrorAction SilentlyContinue
 }
-"@
+'@
+
+    return $template.Replace('__WINGET_PATH__', $escWinget).Replace('__WINGET_ARGS__', $escArgs).Replace('__OUT_LOG_PATH__', $escOut).Replace('__EXIT_CODE_PATH__', $escExit)
 }
 
 function Read-IncrementalLogLines {
@@ -649,9 +749,9 @@ function Read-IncrementalLogLines {
     }
 
     try {
-        $fs = New-Object System.IO.FileStream($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        $fileStream = New-Object System.IO.FileStream($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
         try {
-            $len = [long]$fs.Length
+            $len = [long]$fileStream.Length
             if ($len -lt [long]$Offset.Value) {
                 $Offset.Value = [long]0
             }
@@ -660,9 +760,9 @@ function Read-IncrementalLogLines {
                 $avail = $len - [long]$Offset.Value
                 if ($avail -le 0) { break }
                 $toRead = [int][Math]::Min($avail, [long]1048576)
-                $null = $fs.Seek([long]$Offset.Value, [System.IO.SeekOrigin]::Begin)
+                $null = $fileStream.Seek([long]$Offset.Value, [System.IO.SeekOrigin]::Begin)
                 $buf = New-Object byte[] $toRead
-                $readBytes = $fs.Read($buf, 0, $toRead)
+                $readBytes = $fileStream.Read($buf, 0, $toRead)
                 if ($readBytes -le 0) { break }
 
                 $consumeLen = 0
@@ -683,17 +783,19 @@ function Read-IncrementalLogLines {
                 }
                 $chunkText = [System.Text.Encoding]::UTF8.GetString($buf, $startIdx, ($consumeLen - $startIdx))
                 $Offset.Value = [long]$Offset.Value + [long]$consumeLen
-                foreach ($ln in ($chunkText -split "`r?`n")) {
-                    if (-not [string]::IsNullOrWhiteSpace($ln)) {
-                        $lines.Add($ln) | Out-Null
+                foreach ($logLine in ($chunkText -split "`r?`n")) {
+                    if (-not [string]::IsNullOrWhiteSpace($logLine)) {
+                        $lines.Add($logLine) | Out-Null
                     }
                 }
                 if ($consumeLen -lt $readBytes) { break }
             }
         } finally {
-            $fs.Dispose()
+            $fileStream.Dispose()
         }
-    } catch {}
+    } catch {
+        # Incremental log file may be momentarily rotated or locked; next polling cycle retries cleanly.
+    }
 
     return @($lines)
 }
@@ -711,7 +813,9 @@ function Get-InteractiveDesktopUser {
                 return "$($owner.User)"
             }
         }
-    } catch {}
+    } catch {
+        # Best-effort interactive desktop owner lookup; callers handle $null cleanly.
+    }
     return $null
 }
 
@@ -746,7 +850,7 @@ function Invoke-WingetAsStandardUser {
     $utf8NoBom  = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($runnerPath, $runnerCode, $utf8NoBom)
 
-    $ts = $null
+    $taskService = $null
     $rootFolder = $null
     $registeredTask = $null
     $taskRegistered = $false
@@ -756,22 +860,22 @@ function Invoke-WingetAsStandardUser {
         $offRef = [long]$script:wingetBytesRead
         $newLines = @(Read-IncrementalLogLines -FilePath $outPath -Offset ([ref]$offRef) -FlushRemainder:$Flush)
         $script:wingetBytesRead = $offRef
-        foreach ($ln in $newLines) {
-            Write-Host "  $ln" -ForegroundColor Gray
-            $script:wingetStreamedLines += $ln
+        foreach ($logLine in $newLines) {
+            Write-Host "  $logLine" -ForegroundColor Gray
+            $script:wingetStreamedLines.Add($logLine)
         }
     }
 
     $script:wingetBytesRead = [long]0
-    $script:wingetStreamedLines = @()
+    $script:wingetStreamedLines = New-Object System.Collections.Generic.List[string]
 
     try {
         $ps51Exe = Join-Path -Path $env:SystemRoot -ChildPath "System32\WindowsPowerShell\v1.0\powershell.exe"
 
-        $ts = New-Object -ComObject Schedule.Service
-        $ts.Connect()
-        $rootFolder = $ts.GetFolder("\")
-        $taskDef = $ts.NewTask(0)
+        $taskService = New-Object -ComObject Schedule.Service
+        $taskService.Connect()
+        $rootFolder = $taskService.GetFolder("\")
+        $taskDef = $taskService.NewTask(0)
         $taskDef.RegistrationInfo.Description = "WinDetox temporary non-elevated Winget user-scope upgrade runner"
         $taskDef.Principal.UserId = $currentUser
         $taskDef.Principal.LogonType = 3 # TASK_LOGON_INTERACTIVE_TOKEN
@@ -834,7 +938,11 @@ function Invoke-WingetAsStandardUser {
             }
             if ((Get-Date) -ge $deadline) {
                 $timedOut = $true
-                try { $registeredTask.Stop(0) } catch {}
+                try {
+                    $registeredTask.Stop(0)
+                } catch {
+                    # Task may have finished right as the deadline elapsed.
+                }
                 break
             }
         }
@@ -867,10 +975,16 @@ function Invoke-WingetAsStandardUser {
         if ($registeredTask) {
             try {
                 if ([int]$registeredTask.State -eq 4) { $registeredTask.Stop(0) }
-            } catch {}
+            } catch {
+                # Best-effort stop; task may have completed right before cleanup.
+            }
         }
         if ($taskRegistered -and $rootFolder) {
-            try { $rootFolder.DeleteTask($taskName, 0) } catch {}
+            try {
+                $rootFolder.DeleteTask($taskName, 0)
+            } catch {
+                # Best-effort temporary task cleanup.
+            }
         }
         foreach ($tmpFile in @($runnerPath, $outPath, $exitPath)) {
             if ($tmpFile -and (Test-Path -LiteralPath $tmpFile)) {
@@ -924,7 +1038,6 @@ function Invoke-WingetDirect {
                 $readTask = $proc.StandardOutput.ReadLineAsync()
             } elseif ((Get-Date) -ge $deadline) {
                 $timedOut = $true
-                try { $proc.Kill() } catch {}
                 break
             }
         }
@@ -936,7 +1049,6 @@ function Invoke-WingetDirect {
         while (-not $proc.WaitForExit(500)) {
             if ((Get-Date) -ge $deadline) {
                 $timedOut = $true
-                try { $proc.Kill() } catch {}
                 throw "Elevated Winget pass timed out after $TimeoutMinutes minutes."
             }
         }
@@ -953,8 +1065,7 @@ function Invoke-WingetDirect {
         }
         $exitCode = [int]$proc.ExitCode
     } finally {
-        try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
-        $proc.Dispose()
+        Close-ManagedProcess -Process $proc
     }
 
     return [PSCustomObject]@{
@@ -1142,7 +1253,7 @@ function Invoke-WingetScopePass {
         $AfterSnapshot = Get-WingetUpgradeSnapshot -WingetPath $wingetExe -Scope $Scope
         if ($AfterSnapshot.TimedOut) {
             if ($RebootRequiredCodes -contains $ExitCode) {
-                $Global:RebootReasons += "Winget ($Scope) app upgrade requires a reboot"
+                $Global:RebootReasons.Add("Winget ($Scope) app upgrade requires a reboot")
             }
             Write-Log "Winget ($Scope) post-upgrade verification snapshot timed out (upgrade ExitCode: $ExitCode / $ExitCodeHex). Cannot confirm which packages completed." "WARNING"
             Write-Host " -> Warning: Winget ($Scope) post-upgrade check timed out (ExitCode: $ExitCodeHex). Check log or re-run to verify." -ForegroundColor Yellow
@@ -1156,14 +1267,14 @@ function Invoke-WingetScopePass {
             $AfterMap[$pkg.Id.ToLowerInvariant()] = $pkg
         }
 
-        $Upgraded = @()
-        $StillPending = @()
+        $Upgraded     = New-Object System.Collections.Generic.List[object]
+        $StillPending = New-Object System.Collections.Generic.List[object]
         foreach ($pkg in $PendingBefore) {
             $key = $pkg.Id.ToLowerInvariant()
             if (-not $AfterMap.ContainsKey($key) -or $AfterMap[$key].Version -ne $pkg.Version) {
-                $Upgraded += $pkg
+                $Upgraded.Add($pkg)
             } else {
-                $StillPending += $pkg
+                $StillPending.Add($pkg)
             }
         }
 
@@ -1173,16 +1284,15 @@ function Invoke-WingetScopePass {
 
         # Targeted --force retry ONLY for packages blocked by WinGet's modified portable package check
         $portableModifiedIds = @(Get-WingetPortableModifiedPackageIds -OutputLines $RunOutputLines -PendingPackages $PendingBefore)
-        $ForceRetryPackages = @()
-        if ($portableModifiedIds.Count -gt 0 -and $StillPending.Count -gt 0) {
+        $ForceRetryPackages = @(if ($portableModifiedIds.Count -gt 0 -and $StillPending.Count -gt 0) {
             $modIdSet = @{}
             foreach ($mid in $portableModifiedIds) { $modIdSet[$mid.ToLowerInvariant()] = $true }
             foreach ($pkg in $StillPending) {
                 if ($modIdSet.ContainsKey($pkg.Id.ToLowerInvariant())) {
-                    $ForceRetryPackages += $pkg
+                    $pkg
                 }
             }
-        }
+        })
 
         if ($ForceRetryPackages.Count -gt 0) {
             Write-Log "Detected $($ForceRetryPackages.Count) modified portable package(s) blocked by WinGet safety check ($Scope scope); retrying individually with --force..." "INFO"
@@ -1226,7 +1336,7 @@ function Invoke-WingetScopePass {
             $AfterSnapshot = Get-WingetUpgradeSnapshot -WingetPath $wingetExe -Scope $Scope
             if ($AfterSnapshot.TimedOut) {
                 if ($RebootRequired) {
-                    $Global:RebootReasons += "Winget ($Scope) app upgrade requires a reboot"
+                    $Global:RebootReasons.Add("Winget ($Scope) app upgrade requires a reboot")
                 }
                 Write-Log "Winget ($Scope) post-retry verification snapshot timed out. Cannot confirm final package versions." "WARNING"
                 Write-Host " -> Warning: Winget ($Scope) post-retry check timed out. Re-run to verify remaining upgrades." -ForegroundColor Yellow
@@ -1240,15 +1350,15 @@ function Invoke-WingetScopePass {
                 $AfterMap[$pkg.Id.ToLowerInvariant()] = $pkg
             }
 
-            $Upgraded = @()
-            $StillPending = @()
+            $Upgraded     = New-Object System.Collections.Generic.List[object]
+            $StillPending = New-Object System.Collections.Generic.List[object]
             foreach ($pkg in $PendingBefore) {
                 $key = $pkg.Id.ToLowerInvariant()
                 if (-not $AfterMap.ContainsKey($key) -or $AfterMap[$key].Version -ne $pkg.Version) {
-                    $Upgraded += $pkg
+                    $Upgraded.Add($pkg)
                     if ($ForceRetriedIds.ContainsKey($key)) { $ForceRecoveredCount++ }
                 } else {
-                    $StillPending += $pkg
+                    $StillPending.Add($pkg)
                 }
             }
 
@@ -1273,7 +1383,7 @@ function Invoke-WingetScopePass {
         if ($RebootRequired) {
             Write-Log "Winget ($Scope) reported that a reboot is required to complete one or more upgrades ($ExitCodeHex)." "WARNING"
             Write-Host " -> Upgraded $($Upgraded.Count)/$($PendingBefore.Count) $Scope app(s). Reboot required to finish installation." -ForegroundColor Yellow
-            $Global:RebootReasons += "Winget ($Scope) app upgrade requires a reboot"
+            $Global:RebootReasons.Add("Winget ($Scope) app upgrade requires a reboot")
             $Global:CurrentTaskStatus = "Warning"
             return
         }
@@ -1302,7 +1412,11 @@ function Invoke-WingetScopePass {
 function Format-ConsoleLine {
     param ([string]$Text)
     $width = 78
-    try { $width = [Math]::Max(20, [Console]::WindowWidth - 2) } catch {}
+    try {
+        $width = [Math]::Max(20, [Console]::WindowWidth - 2)
+    } catch {
+        # Fallback to 78-column width when stdout is redirected.
+    }
     if ($null -eq $Text) { $Text = "" }
     if ($Text.Length -gt $width) {
         return $Text.Substring(0, $width - 3) + "..."
@@ -1315,7 +1429,9 @@ function Clear-ConsoleInputBuffer {
         while ([Console]::KeyAvailable) {
             [Console]::ReadKey($true) | Out-Null
         }
-    } catch {}
+    } catch {
+        # Redirected or non-interactive stdin does not support KeyAvailable.
+    }
 }
 
 function New-MaintenanceMenuRows {
@@ -1365,26 +1481,25 @@ function Get-VisibleMaintenanceMenuRows {
     )
 
     $map = @{}
-    foreach ($r in $Rows) { $map[$r.Key] = $r }
+    foreach ($row in $Rows) { $map[$row.Key] = $row }
 
-    $visible = @()
-    foreach ($r in $Rows) {
-        if ($r.Kind -eq "Group") {
-            $visible += $r
-        } elseif ($r.Kind -eq "Task") {
-            $grp = $map[$r.Group]
+    $visible = @(foreach ($row in $Rows) {
+        if ($row.Kind -eq "Group") {
+            $row
+        } elseif ($row.Kind -eq "Task") {
+            $grp = $map[$row.Group]
             if (-not $grp -or $grp.Expanded) {
-                $visible += $r
+                $row
             }
-        } elseif ($r.Kind -eq "SubToggle") {
-            $grp = $map[$r.Group]
-            $par = $map[$r.Parent]
+        } elseif ($row.Kind -eq "SubToggle") {
+            $grp = $map[$row.Group]
+            $par = $map[$row.Parent]
             if ((-not $grp -or $grp.Expanded) -and (-not $par -or $par.Expanded)) {
-                $visible += $r
+                $row
             }
         }
-    }
-    return @($visible)
+    })
+    return $visible
 }
 
 function Get-MaintenanceRowCollapsedSuffix {
@@ -1436,79 +1551,216 @@ function Get-MaintenanceRowCollapsedSuffix {
     return ""
 }
 
+function Get-MaintenanceMenuViewport {
+    param (
+        [Parameter(Mandatory = $true)]
+        [int]$TotalRows,
+        [Parameter(Mandatory = $true)]
+        [int]$SelectedIndex,
+        [Parameter(Mandatory = $true)]
+        [int]$ScrollOffset,
+        [Parameter(Mandatory = $true)]
+        [int]$MaxBodyLines
+    )
+
+    if ($TotalRows -le 0) {
+        return [PSCustomObject]@{
+            StartIndex          = 0
+            VisibleCount        = 0
+            AboveCount          = 0
+            BelowCount          = 0
+            ScrollOffset        = 0
+            ShowTopIndicator    = $false
+            ShowBottomIndicator = $false
+            RenderedBodyLines   = 0
+        }
+    }
+
+    $maxBody = [Math]::Max(1, $MaxBodyLines)
+    $sel = [Math]::Max(0, [Math]::Min($SelectedIndex, $TotalRows - 1))
+
+    # Full fit: no scrolling or indicators needed
+    if ($TotalRows -le $maxBody) {
+        return [PSCustomObject]@{
+            StartIndex          = 0
+            VisibleCount        = $TotalRows
+            AboveCount          = 0
+            BelowCount          = 0
+            ScrollOffset        = 0
+            ShowTopIndicator    = $false
+            ShowBottomIndicator = $false
+            RenderedBodyLines   = $TotalRows
+        }
+    }
+
+    # Ultra-short terminal fallback (1-2 body lines: no room for scroll indicators)
+    if ($maxBody -le 2) {
+        $offset = [Math]::Max(0, [Math]::Min($ScrollOffset, $TotalRows - $maxBody))
+        if ($sel -lt $offset) {
+            $offset = $sel
+        } elseif ($sel -ge ($offset + $maxBody)) {
+            $offset = $sel - $maxBody + 1
+        }
+        $offset = [Math]::Max(0, [Math]::Min($offset, $TotalRows - $maxBody))
+        return [PSCustomObject]@{
+            StartIndex          = $offset
+            VisibleCount        = $maxBody
+            AboveCount          = $offset
+            BelowCount          = $TotalRows - ($offset + $maxBody)
+            ScrollOffset        = $offset
+            ShowTopIndicator    = $false
+            ShowBottomIndicator = $false
+            RenderedBodyLines   = $maxBody
+        }
+    }
+
+    # Windowed scrolling with dynamic top/bottom indicators (total lines always <= $maxBody)
+    $offset = [Math]::Max(0, [Math]::Min($ScrollOffset, $TotalRows - 1))
+    if ($sel -lt $offset) {
+        $offset = $sel
+    }
+
+    $hasAbove = ($offset -gt 0)
+    $rowsWithoutBottom = $maxBody - $(if ($hasAbove) { 1 } else { 0 })
+    if (($offset + $rowsWithoutBottom) -ge $TotalRows) {
+        $idealOffset = [Math]::Max(0, $TotalRows - $rowsWithoutBottom)
+        if ($idealOffset -lt $offset) {
+            $offset = $idealOffset
+            $hasAbove = ($offset -gt 0)
+            $rowsWithoutBottom = $maxBody - $(if ($hasAbove) { 1 } else { 0 })
+        }
+        $hasBelow = $false
+        $visCount = [Math]::Min($TotalRows - $offset, $rowsWithoutBottom)
+    } else {
+        $hasBelow = $true
+        $visCount = [Math]::Max(1, $maxBody - $(if ($hasAbove) { 1 } else { 0 }) - 1)
+    }
+
+    if ($sel -ge ($offset + $visCount)) {
+        if ($sel -eq ($TotalRows - 1)) {
+            $hasBelow = $false
+            $hasAbove = $true
+            $visCount = [Math]::Max(1, $maxBody - 1)
+            $offset = [Math]::Max(0, $TotalRows - $visCount)
+            $hasAbove = ($offset -gt 0)
+        } else {
+            $visCount = [Math]::Max(1, $maxBody - 2)
+            $offset = [Math]::Max(0, $sel - $visCount + 1)
+            if (($offset + ($maxBody - 1)) -ge $TotalRows) {
+                $offset = [Math]::Max(0, $TotalRows - ($maxBody - 1))
+                $hasAbove = ($offset -gt 0)
+                $hasBelow = $false
+                $visCount = $TotalRows - $offset
+            } else {
+                $hasAbove = ($offset -gt 0)
+                $hasBelow = $true
+                $visCount = [Math]::Max(1, $maxBody - $(if ($hasAbove) { 1 } else { 0 }) - 1)
+            }
+        }
+    }
+
+    $aboveCount = $offset
+    $belowCount = [Math]::Max(0, $TotalRows - ($offset + $visCount))
+    $showTop    = ($aboveCount -gt 0)
+    $showBottom = ($belowCount -gt 0)
+    $rendered   = $visCount + $(if ($showTop) { 1 } else { 0 }) + $(if ($showBottom) { 1 } else { 0 })
+
+    return [PSCustomObject]@{
+        StartIndex          = $offset
+        VisibleCount        = $visCount
+        AboveCount          = $aboveCount
+        BelowCount          = $belowCount
+        ScrollOffset        = $offset
+        ShowTopIndicator    = $showTop
+        ShowBottomIndicator = $showBottom
+        RenderedBodyLines   = $rendered
+    }
+}
+
 function Show-MaintenanceMenu {
     $rows = @(New-MaintenanceMenuRows)
     $byKey = @{}
     foreach ($r in $rows) { $byKey[$r.Key] = $r }
 
-    $cursorKey  = $rows[0].Key
-    $statusNote = ""
+    $cursorKey    = $rows[0].Key
+    $statusNote   = ""
+    $scrollOffset = 0
 
-    Write-Host ""
-    Write-Host "Select the updates and maintenance tasks to run now:" -ForegroundColor Cyan
-    Write-Host "BE PATIENT: Some tasks can take hours. If truly stuck, just reboot and run WinDetox again." -ForegroundColor Yellow
-    Write-Host "Use " -NoNewline
-    Write-Host "Up/Down" -ForegroundColor Yellow -NoNewline
-    Write-Host " move, " -NoNewline
-    Write-Host "Left/Right" -ForegroundColor Yellow -NoNewline
-    Write-Host " fold, " -NoNewline
-    Write-Host "Space" -ForegroundColor Yellow -NoNewline
-    Write-Host " toggle, " -NoNewline
-    Write-Host "A" -ForegroundColor Yellow -NoNewline
-    Write-Host " All, " -NoNewline
-    Write-Host "D" -ForegroundColor Yellow -NoNewline
-    Write-Host " Default, " -NoNewline
-    Write-Host "U" -ForegroundColor Yellow -NoNewline
-    Write-Host " Updates, " -NoNewline
-    Write-Host "N" -ForegroundColor Yellow -NoNewline
-    Write-Host " None, " -NoNewline
-    Write-Host "Enter" -ForegroundColor Green -NoNewline
-    Write-Host " start, " -NoNewline
-    Write-Host "Esc" -ForegroundColor Red -NoNewline
-    Write-Host " cancel."
-    Write-Host ""
+    $WriteMenuHeader = {
+        Write-Host ""
+        Write-Host "Select the updates and maintenance tasks to run now:" -ForegroundColor Cyan
+        Write-Host "BE PATIENT: Some tasks can take hours. If truly stuck, just reboot and run WinDetox again." -ForegroundColor Yellow
+        Write-Host "Use " -NoNewline
+        Write-Host "Up/Down" -ForegroundColor Yellow -NoNewline
+        Write-Host " move, " -NoNewline
+        Write-Host "Left/Right" -ForegroundColor Yellow -NoNewline
+        Write-Host " fold, " -NoNewline
+        Write-Host "Space" -ForegroundColor Yellow -NoNewline
+        Write-Host " toggle, " -NoNewline
+        Write-Host "A" -ForegroundColor Yellow -NoNewline
+        Write-Host " All, " -NoNewline
+        Write-Host "D" -ForegroundColor Yellow -NoNewline
+        Write-Host " Default, " -NoNewline
+        Write-Host "U" -ForegroundColor Yellow -NoNewline
+        Write-Host " Updates, " -NoNewline
+        Write-Host "N" -ForegroundColor Yellow -NoNewline
+        Write-Host " None, " -NoNewline
+        Write-Host "Enter" -ForegroundColor Green -NoNewline
+        Write-Host " start, " -NoNewline
+        Write-Host "Esc" -ForegroundColor Red -NoNewline
+        Write-Host " cancel."
+        Write-Host ""
+    }
 
-    # Protect against small terminal buffers even if the user expands every collapsible item (33 lines max)
-    $maxTotalLines = $rows.Count + 2
+    & $WriteMenuHeader
+
+    $lastWinH = 30
+    $lastWinW = 80
     try {
-        if ([Console]::BufferHeight -lt ($maxTotalLines + 12)) {
-            [Console]::BufferHeight = $maxTotalLines + 14
-        }
-    } catch {}
+        $lastWinH = [Math]::Max(8, [Console]::WindowHeight)
+        $lastWinW = [Math]::Max(20, [Console]::WindowWidth)
+    } catch {
+        # Fallback to 80x30 dimensions when console metrics are unavailable.
+    }
 
-    # Pre-allocate only initial visible lines (22 rows + 2 footer = 24 lines) so 30-row terminals do not scroll the header off screen
-    $initVisRows    = @(Get-VisibleMaintenanceMenuRows -Rows $rows)
-    $initVisLines   = $initVisRows.Count + 2
-    $neededNewlines = $initVisLines - 1
+    # Pre-allocate only what fits cleanly below the 5-line header inside the visible window
+    # so short terminals never scroll menu rows above $menuTop and leave duplicate highlights
+    $initVisRows     = @(Get-VisibleMaintenanceMenuRows -Rows $rows)
+    $initVisLines    = $initVisRows.Count + 2
+    $reservedHeader  = if ($lastWinH -ge 12) { 5 } else { 0 }
+    $maxInitArea     = [Math]::Max(3, $lastWinH - $reservedHeader)
+    $initAllocLines  = [Math]::Min($initVisLines, $maxInitArea)
+    $neededNewlines  = [Math]::Max(0, $initAllocLines - 1)
+    for ($lineIdx = 0; $lineIdx -lt $neededNewlines; $lineIdx++) { Write-Host "" }
+    $menuTop = 0
     try {
-        if (([Console]::CursorTop + $maxTotalLines) -gt [Console]::BufferHeight) {
-            $neededNewlines = $maxTotalLines - 1
-        }
-    } catch {}
-    for ($l = 0; $l -lt $neededNewlines; $l++) { Write-Host "" }
-    $maxSafeTop = [Math]::Max(0, [Console]::BufferHeight - $maxTotalLines)
-    $menuTop    = [Math]::Min($maxSafeTop, [Math]::Max(0, [Console]::CursorTop - $neededNewlines))
-    $highWaterLines = $initVisLines
+        $menuTop = [Math]::Max(0, [Console]::CursorTop - $neededNewlines)
+    } catch {
+        # Fallback to row 0 if CursorTop is unavailable in this host.
+    }
+    $highWaterLines    = $initAllocLines
+    $lastRenderedLines = $initAllocLines
+    $lastPageSize      = [Math]::Max(1, $initAllocLines - 2)
 
     $ResolveCursorIndex = {
         param([object[]]$VisList, [ref]$KeyRef)
-        for ($k = 0; $k -lt $VisList.Count; $k++) {
-            if ($VisList[$k].Key -eq $KeyRef.Value) { return $k }
+        for ($visIdx = 0; $visIdx -lt $VisList.Count; $visIdx++) {
+            if ($VisList[$visIdx].Key -eq $KeyRef.Value) { return $visIdx }
         }
         $curObj = $byKey[$KeyRef.Value]
         if ($curObj -and $curObj.Parent) {
-            for ($k = 0; $k -lt $VisList.Count; $k++) {
-                if ($VisList[$k].Key -eq $curObj.Parent) {
+            for ($visIdx = 0; $visIdx -lt $VisList.Count; $visIdx++) {
+                if ($VisList[$visIdx].Key -eq $curObj.Parent) {
                     $KeyRef.Value = $curObj.Parent
-                    return $k
+                    return $visIdx
                 }
             }
         }
         if ($curObj -and $curObj.Group) {
-            for ($k = 0; $k -lt $VisList.Count; $k++) {
-                if ($VisList[$k].Key -eq $curObj.Group) {
+            for ($visIdx = 0; $visIdx -lt $VisList.Count; $visIdx++) {
+                if ($VisList[$visIdx].Key -eq $curObj.Group) {
                     $KeyRef.Value = $curObj.Group
-                    return $k
+                    return $visIdx
                 }
             }
         }
@@ -1517,26 +1769,75 @@ function Show-MaintenanceMenu {
     }
 
     $DrawMenu = {
-        param([object[]]$VisRows, [int]$Sel, [string]$Note, [ref]$HighWater)
+        param([object[]]$VisRows, [int]$Sel, [string]$Note, [ref]$HighWater, [ref]$ScrollRef, [ref]$RenderedRef, [ref]$PageSizeRef)
         $visCount = $VisRows.Count
-        $visLines = $visCount + 2
-        $bufH = 30
-        try { $bufH = [Math]::Max(1, [Console]::BufferHeight) } catch {}
-        if ($menuTop -ge $bufH) {
-            $menuTop = 0
-            try { Clear-Host } catch {}
-        }
+        $bufH   = 30
+        $winH   = 30
+        $winW   = 80
+        $winTop = 0
         try {
-            [Console]::SetCursorPosition(0, $menuTop)
+            $bufH   = [Math]::Max(1, [Console]::BufferHeight)
+            $winH   = [Math]::Max(4, [Console]::WindowHeight)
+            $winW   = [Math]::Max(20, [Console]::WindowWidth)
+            $winTop = [Math]::Max(0, [Console]::WindowTop)
         } catch {
-            $menuTop = 0
-            try { Clear-Host } catch {}
-            [Console]::SetCursorPosition(0, 0)
+            # Keep default viewport metrics if console dimensions throw in a non-standard host.
         }
 
-        for ($i = 0; $i -lt $visCount; $i++) {
+        # Re-anchor cleanly if the user resized the terminal window or $menuTop is out of bounds
+        if (($winH -ne $lastWinH) -or ($winW -ne $lastWinW) -or ($menuTop -ge $bufH) -or ($menuTop -ge ($winTop + $winH - 2))) {
+            try { Clear-Host } catch { <# Best-effort screen clear on terminal resize. #> }
+            if ($winH -ge 12) {
+                & $WriteMenuHeader
+            }
+            try {
+                $menuTop = [Math]::Max(0, [Console]::CursorTop)
+                $bufH    = [Math]::Max(1, [Console]::BufferHeight)
+                $winH    = [Math]::Max(4, [Console]::WindowHeight)
+                $winW    = [Math]::Max(20, [Console]::WindowWidth)
+                $winTop  = [Math]::Max(0, [Console]::WindowTop)
+            } catch {
+                $menuTop = 0
+            }
+            $lastWinH = $winH
+            $lastWinW = $winW
+            $HighWater.Value = 0
+        }
+
+        $availFromWindow = ($winTop + $winH) - $menuTop
+        if ($availFromWindow -lt 3) { $availFromWindow = $winH }
+        $availMenuLines = [Math]::Max(3, [Math]::Min($bufH - $menuTop, $availFromWindow))
+        $maxBodyLines   = [Math]::Max(1, $availMenuLines - 2)
+
+        $vp = Get-MaintenanceMenuViewport -TotalRows $visCount -SelectedIndex $Sel -ScrollOffset $ScrollRef.Value -MaxBodyLines $maxBodyLines
+        $ScrollRef.Value   = $vp.ScrollOffset
+        $PageSizeRef.Value = [Math]::Max(1, $vp.VisibleCount)
+
+        $lineIdx = 0
+        $WriteRowAt = {
+            param([int]$Offset, [string]$Text, [string]$Fg = "Gray", [string]$Bg = "")
+            $targetRow = $menuTop + $Offset
+            if ($targetRow -ge $bufH) { return }
+            try { [Console]::SetCursorPosition(0, $targetRow) } catch { return }
+            if ($Bg) {
+                Write-Host $Text -ForegroundColor $Fg -BackgroundColor $Bg -NoNewline
+            } else {
+                Write-Host $Text -ForegroundColor $Fg -NoNewline
+            }
+        }
+
+        if ($vp.ShowTopIndicator) {
+            $topText = Format-ConsoleLine -Text ("  ^ {0} more above (Up / PgUp)" -f $vp.AboveCount)
+            & $WriteRowAt $lineIdx $topText "DarkYellow" ""
+            $lineIdx++
+        }
+
+        $selViewportLine = $lineIdx
+        for ($j = 0; $j -lt $vp.VisibleCount; $j++) {
+            $i = $vp.StartIndex + $j
             $row = $VisRows[$i]
             $isSel = ($i -eq $Sel)
+            if ($isSel) { $selViewportLine = $lineIdx }
             $prefix = if ($isSel) { "> " } else { "  " }
 
             $mark = " "
@@ -1578,22 +1879,31 @@ function Show-MaintenanceMenu {
             $padded = Format-ConsoleLine -Text $rawLine
 
             if ($isSel) {
-                Write-Host $padded -ForegroundColor Black -BackgroundColor Cyan -NoNewline
-                Write-Host ""
+                & $WriteRowAt $lineIdx $padded "Black" "Cyan"
             } elseif ($row.Kind -eq "Group") {
-                Write-Host $padded -ForegroundColor White
+                & $WriteRowAt $lineIdx $padded "White" ""
             } elseif ($isDimmed) {
-                Write-Host $padded -ForegroundColor DarkGray
+                & $WriteRowAt $lineIdx $padded "DarkGray" ""
             } elseif ($row.Checked) {
-                Write-Host $padded -ForegroundColor Gray
+                & $WriteRowAt $lineIdx $padded "Gray" ""
             } else {
-                Write-Host $padded -ForegroundColor DarkGray
+                & $WriteRowAt $lineIdx $padded "DarkGray" ""
             }
+            $lineIdx++
         }
 
-        Write-Host (Format-ConsoleLine -Text "")
+        if ($vp.ShowBottomIndicator) {
+            $botText = Format-ConsoleLine -Text ("  v {0} more below (Down / PgDn)" -f $vp.BelowCount)
+            & $WriteRowAt $lineIdx $botText "DarkYellow" ""
+            $lineIdx++
+        }
+
+        # Blank separator line + footer status line
+        & $WriteRowAt $lineIdx (Format-ConsoleLine -Text "") "Gray" ""
+        $lineIdx++
+
         if ($Note) {
-            Write-Host (Format-ConsoleLine -Text "  $Note") -ForegroundColor Yellow -NoNewline
+            & $WriteRowAt $lineIdx (Format-ConsoleLine -Text "  $Note") "Yellow" ""
         } else {
             $selectedTasks = @($rows | Where-Object { $_.Kind -eq "Task" -and $_.Checked }).Count
             $selRow = $VisRows[$Sel]
@@ -1604,42 +1914,54 @@ function Show-MaintenanceMenu {
             } else {
                 "Press Enter to start semi-unattended run"
             }
-            Write-Host (Format-ConsoleLine -Text "  Selected tasks: $selectedTasks   ($hint)") -ForegroundColor DarkCyan -NoNewline
+            & $WriteRowAt $lineIdx (Format-ConsoleLine -Text "  Selected tasks: $selectedTasks   ($hint)") "DarkCyan" ""
         }
+        $lineIdx++
+
+        $renderedLines = $lineIdx
+        $RenderedRef.Value = $renderedLines
 
         # Clear any leftover lines below the footer when collapsing an expanded section
-        if ($visLines -lt $HighWater.Value) {
+        if ($renderedLines -lt $HighWater.Value) {
             $blankLine = Format-ConsoleLine -Text ""
-            for ($clearIdx = $visLines; $clearIdx -lt $HighWater.Value; $clearIdx++) {
+            for ($clearIdx = $renderedLines; $clearIdx -lt $HighWater.Value; $clearIdx++) {
                 $clearRow = $menuTop + $clearIdx
-                if ($clearRow -lt [Console]::BufferHeight) {
-                    [Console]::SetCursorPosition(0, $clearRow)
-                    Write-Host $blankLine -NoNewline
+                if ($clearRow -lt $bufH -and $clearIdx -lt $availMenuLines) {
+                    try {
+                        [Console]::SetCursorPosition(0, $clearRow)
+                        Write-Host $blankLine -NoNewline
+                    } catch {
+                        # Best-effort ghost-line clear if window shrank mid-draw.
+                    }
                 }
             }
         }
-        if ($visLines -gt $HighWater.Value) {
-            $HighWater.Value = $visLines
+        if ($renderedLines -gt $HighWater.Value) {
+            $HighWater.Value = $renderedLines
         }
 
-        # Keep highlighted row inside terminal viewport when expanded beyond window height
+        # Keep cursor anchored inside the rendered viewport without triggering scroll
         try {
-            $anchorOffset = if ($Sel -le 2) { 0 } elseif ($Sel -ge ($visCount - 2)) { $visLines - 1 } else { $Sel }
-            $anchorRow = [Math]::Min([Math]::Max(0, $menuTop + $anchorOffset), [Math]::Max(0, [Console]::BufferHeight - 1))
+            $anchorOffset = $selViewportLine
+            $anchorRow = [Math]::Min([Math]::Max(0, $menuTop + $anchorOffset), [Math]::Max(0, $bufH - 1))
             [Console]::SetCursorPosition(0, $anchorRow)
-        } catch {}
+        } catch {
+            # Best-effort cursor anchor; next keypress re-anchors on resize.
+        }
     }
 
     $prevCursorVisible = $true
     try {
         $prevCursorVisible = [Console]::CursorVisible
         [Console]::CursorVisible = $false
-    } catch {}
+    } catch {
+        # Some terminal hosts do not allow toggling CursorVisible.
+    }
 
     try {
         $visRows = @(Get-VisibleMaintenanceMenuRows -Rows $rows)
         $selIdx  = & $ResolveCursorIndex -VisList $visRows -KeyRef ([ref]$cursorKey)
-        & $DrawMenu -VisRows $visRows -Sel $selIdx -Note $statusNote -HighWater ([ref]$highWaterLines)
+        & $DrawMenu -VisRows $visRows -Sel $selIdx -Note $statusNote -HighWater ([ref]$highWaterLines) -ScrollRef ([ref]$scrollOffset) -RenderedRef ([ref]$lastRenderedLines) -PageSizeRef ([ref]$lastPageSize)
         Clear-ConsoleInputBuffer
 
         while ($true) {
@@ -1657,6 +1979,20 @@ function Show-MaintenanceMenu {
                 'DownArrow' {
                     $newIdx = ($selIdx + 1) % $visRows.Count
                     $cursorKey = $visRows[$newIdx].Key
+                }
+                'PageUp' {
+                    $newIdx = [Math]::Max(0, $selIdx - $lastPageSize)
+                    $cursorKey = $visRows[$newIdx].Key
+                }
+                'PageDown' {
+                    $newIdx = [Math]::Min($visRows.Count - 1, $selIdx + $lastPageSize)
+                    $cursorKey = $visRows[$newIdx].Key
+                }
+                'Home' {
+                    $cursorKey = $visRows[0].Key
+                }
+                'End' {
+                    $cursorKey = $visRows[$visRows.Count - 1].Key
                 }
                 { $_ -in @('RightArrow', 'OemPlus', 'Add') } {
                     if ($curRow.Collapsible) {
@@ -1689,7 +2025,7 @@ function Show-MaintenanceMenu {
                         $groupTasks = @($rows | Where-Object { $_.Kind -eq "Task" -and $_.Group -eq $row.Key })
                         $allChecked = (@($groupTasks | Where-Object { $_.Checked }).Count -eq $groupTasks.Count)
                         $newVal = -not $allChecked
-                        foreach ($t in $groupTasks) { $t.Checked = $newVal }
+                        foreach ($taskRow in $groupTasks) { $taskRow.Checked = $newVal }
                         if ($newVal -and $row.Key -eq "Updates" -and (-not $byKey["WingetMachine"].Checked) -and (-not $byKey["WingetUser"].Checked)) {
                             $byKey["WingetMachine"].Checked = $true
                             $byKey["WingetUser"].Checked = $true
@@ -1715,8 +2051,8 @@ function Show-MaintenanceMenu {
                     }
                 }
                 'A' {
-                    foreach ($r in $rows) {
-                        if ($r.Kind -eq "Task") { $r.Checked = $true }
+                    foreach ($menuRow in $rows) {
+                        if ($menuRow.Kind -eq "Task") { $menuRow.Checked = $true }
                     }
                     if ((-not $byKey["WingetMachine"].Checked) -and (-not $byKey["WingetUser"].Checked)) {
                         $byKey["WingetMachine"].Checked = $true
@@ -1724,15 +2060,15 @@ function Show-MaintenanceMenu {
                     }
                 }
                 'D' {
-                    foreach ($r in $rows) {
-                        if ($r.Kind -ne "Group") { $r.Checked = $r.Default }
-                        if ($r.Collapsible)      { $r.Expanded = $r.DefaultExpanded }
+                    foreach ($menuRow in $rows) {
+                        if ($menuRow.Kind -ne "Group") { $menuRow.Checked = $menuRow.Default }
+                        if ($menuRow.Collapsible)      { $menuRow.Expanded = $menuRow.DefaultExpanded }
                     }
                 }
                 'U' {
-                    foreach ($r in $rows) {
-                        if ($r.Kind -eq "Task") {
-                            $r.Checked = ($r.Group -eq "Updates")
+                    foreach ($menuRow in $rows) {
+                        if ($menuRow.Kind -eq "Task") {
+                            $menuRow.Checked = ($menuRow.Group -eq "Updates")
                         }
                     }
                     if ((-not $byKey["WingetMachine"].Checked) -and (-not $byKey["WingetUser"].Checked)) {
@@ -1741,8 +2077,8 @@ function Show-MaintenanceMenu {
                     }
                 }
                 'N' {
-                    foreach ($r in $rows) {
-                        if ($r.Kind -eq "Task") { $r.Checked = $false }
+                    foreach ($menuRow in $rows) {
+                        if ($menuRow.Kind -eq "Task") { $menuRow.Checked = $false }
                     }
                 }
                 'Enter' {
@@ -1750,9 +2086,8 @@ function Show-MaintenanceMenu {
                     if (-not $anySelected) {
                         $statusNote = "Please select at least one task, or press Esc to cancel."
                     } else {
-                        $curVisLines = $visRows.Count + 2
-                        $endRow = [Math]::Min($menuTop + $curVisLines - 1, [Math]::Max(0, [Console]::BufferHeight - 1))
-                        try { [Console]::SetCursorPosition(0, $endRow) } catch {}
+                        $endRow = [Math]::Min($menuTop + $lastRenderedLines - 1, [Math]::Max(0, [Console]::BufferHeight - 1))
+                        try { [Console]::SetCursorPosition(0, $endRow) } catch { <# Best-effort cursor placement after menu exit. #> }
                         Write-Host ""
                         Write-Host ""
                         $wuEnabled = $byKey["WindowsUpdate"].Checked
@@ -1790,9 +2125,8 @@ function Show-MaintenanceMenu {
                     }
                 }
                 'Escape' {
-                    $curVisLines = $visRows.Count + 2
-                    $endRow = [Math]::Min($menuTop + $curVisLines - 1, [Math]::Max(0, [Console]::BufferHeight - 1))
-                    try { [Console]::SetCursorPosition(0, $endRow) } catch {}
+                    $endRow = [Math]::Min($menuTop + $lastRenderedLines - 1, [Math]::Max(0, [Console]::BufferHeight - 1))
+                    try { [Console]::SetCursorPosition(0, $endRow) } catch { <# Best-effort cursor placement on cancel. #> }
                     Write-Host ""
                     Write-Host ""
                     return $null
@@ -1801,7 +2135,7 @@ function Show-MaintenanceMenu {
 
             $visRows = @(Get-VisibleMaintenanceMenuRows -Rows $rows)
             $selIdx  = & $ResolveCursorIndex -VisList $visRows -KeyRef ([ref]$cursorKey)
-            & $DrawMenu -VisRows $visRows -Sel $selIdx -Note $statusNote -HighWater ([ref]$highWaterLines)
+            & $DrawMenu -VisRows $visRows -Sel $selIdx -Note $statusNote -HighWater ([ref]$highWaterLines) -ScrollRef ([ref]$scrollOffset) -RenderedRef ([ref]$lastRenderedLines) -PageSizeRef ([ref]$lastPageSize)
         }
     } catch {
         # Fallback to plain Read-Host preset prompt if console cursor/ReadKey APIs fail
@@ -1819,9 +2153,9 @@ function Show-MaintenanceMenu {
             if ($presetKey -eq "Q") { return $null }
             if ($presetKey -in @("D", "A", "U")) {
                 if ($presetKey -eq "A") {
-                    foreach ($r in $rows) { if ($r.Kind -eq "Task") { $r.Checked = $true } }
+                    foreach ($menuRow in $rows) { if ($menuRow.Kind -eq "Task") { $menuRow.Checked = $true } }
                 } elseif ($presetKey -eq "U") {
-                    foreach ($r in $rows) { if ($r.Kind -eq "Task") { $r.Checked = ($r.Group -eq "Updates") } }
+                    foreach ($menuRow in $rows) { if ($menuRow.Kind -eq "Task") { $menuRow.Checked = ($menuRow.Group -eq "Updates") } }
                 }
                 $wuEnabled = $byKey["WindowsUpdate"].Checked
                 $wgEnabled = $byKey["WingetUpdates"].Checked
@@ -1859,7 +2193,7 @@ function Show-MaintenanceMenu {
             Write-Host "Invalid choice. Enter D, A, U, or Q." -ForegroundColor Yellow
         }
     } finally {
-        try { [Console]::CursorVisible = $prevCursorVisible } catch {}
+        try { [Console]::CursorVisible = $prevCursorVisible } catch { <# Best-effort cursor visibility restore. #> }
     }
 }
 
@@ -1930,7 +2264,9 @@ function Show-ChoiceMenu {
         try {
             $prevCursorVisible = [Console]::CursorVisible
             [Console]::CursorVisible = $false
-        } catch {}
+        } catch {
+            # Some terminal hosts do not allow toggling CursorVisible.
+        }
 
         & $DrawChoices -Sel $selected
         # Flush any buffered keypresses from long-running tasks before accepting user input
@@ -1996,7 +2332,7 @@ function Show-ChoiceMenu {
             Write-Host "Invalid choice. Please enter a number between 1 and $count (or 0 to cancel)." -ForegroundColor Yellow
         }
     } finally {
-        try { [Console]::CursorVisible = $prevCursorVisible } catch {}
+        try { [Console]::CursorVisible = $prevCursorVisible } catch { <# Best-effort cursor visibility restore. #> }
     }
 }
 
@@ -2016,8 +2352,7 @@ function Get-VolumeCachePlan {
     $RecycleBinKeys      = @("Recycle Bin")
     $PreviousWindowsKeys = @("Previous Installations", "Windows ESD installation files", "Upgrade Discarded Files")
 
-    $plan = @()
-    foreach ($name in $KeyNames) {
+    $plan = @(foreach ($name in $KeyNames) {
         if ($AlwaysExcludedKeys -contains $name) {
             $val = 0
             $cat = "AlwaysExcluded"
@@ -2032,12 +2367,12 @@ function Get-VolumeCachePlan {
             $cat = "Standard"
         }
 
-        $plan += [PSCustomObject]@{
+        [PSCustomObject]@{
             KeyName    = $name
             Category   = $cat
             StateValue = $val
         }
-    }
+    })
     return $plan
 }
 
@@ -2051,8 +2386,8 @@ function Get-SystemDriveFreeBytes {
         return [int64]$di.AvailableFreeSpace
     } catch {
         try {
-            $dl = if ($env:SystemDrive) { $env:SystemDrive.TrimEnd(':') } else { 'C' }
-            $psd = Get-PSDrive -Name $dl -ErrorAction Stop
+            $driveLetter = if ($env:SystemDrive) { $env:SystemDrive.TrimEnd(':') } else { 'C' }
+            $psd = Get-PSDrive -Name $driveLetter -ErrorAction Stop
             return [int64]$psd.Free
         } catch {
             return $null
@@ -2089,26 +2424,23 @@ function Get-InternalFixedVolumes {
     $sysDrive = if ($env:SystemDrive) { $env:SystemDrive.TrimEnd('\') } else { "C:" }
 
     $physMap = @{}
-    try {
-        foreach ($pd in @(Get-PhysicalDisk -ErrorAction SilentlyContinue)) {
-            if ($null -ne $pd.DeviceId) {
-                $physMap["$($pd.DeviceId)"] = $pd
-            }
+    foreach ($physDisk in @(Get-PhysicalDisk -ErrorAction SilentlyContinue)) {
+        if ($null -ne $physDisk.DeviceId) {
+            $physMap["$($physDisk.DeviceId)"] = $physDisk
         }
-    } catch {}
+    }
 
-    $results = @()
     $volumes = @(Get-Volume -ErrorAction SilentlyContinue | Where-Object { $_.DriveLetter -and $_.DriveType -eq "Fixed" })
 
-    foreach ($vol in $volumes) {
-        $dl = "$($vol.DriveLetter)"
+    $results = @(foreach ($vol in $volumes) {
+        $driveLetter = "$($vol.DriveLetter)"
         $part = $null
         $disk = $null
         $phys = $null
 
-        try { $part = Get-Partition -DriveLetter $dl -ErrorAction SilentlyContinue | Select-Object -First 1 } catch {}
+        $part = Get-Partition -DriveLetter $driveLetter -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($part) {
-            try { $disk = Get-Disk -Number $part.DiskNumber -ErrorAction SilentlyContinue | Select-Object -First 1 } catch {}
+            $disk = Get-Disk -Number $part.DiskNumber -ErrorAction SilentlyContinue | Select-Object -First 1
             $devKey = "$($part.DiskNumber)"
             if ($physMap.ContainsKey($devKey)) { $phys = $physMap[$devKey] }
         }
@@ -2121,10 +2453,10 @@ function Get-InternalFixedVolumes {
         $provType     = if ($disk -and $disk.ProvisioningType) { "$($disk.ProvisioningType)" } else { "Unknown" }
         $mediaType    = if ($phys -and $phys.MediaType) { "$($phys.MediaType)" } else { "Unspecified" }
         $isVhdx       = ($busType -eq "File Backed Virtual") -or ($friendlyName -match 'Virtual Disk') -or ($diskLocation -match '\.vhdx?$')
-        $isSysDrive   = ("${dl}:" -ieq $sysDrive)
+        $isSysDrive   = ("${driveLetter}:" -ieq $sysDrive)
 
-        $results += [PSCustomObject]@{
-            DriveLetter      = $dl
+        [PSCustomObject]@{
+            DriveLetter      = $driveLetter
             Label            = if ($vol.FileSystemLabel) { "$($vol.FileSystemLabel)" } else { "" }
             FileSystemType   = if ($vol.FileSystemType) { "$($vol.FileSystemType)" } else { "Unknown" }
             DiskNumber       = if ($part) { [int]$part.DiskNumber } else { -1 }
@@ -2134,13 +2466,14 @@ function Get-InternalFixedVolumes {
             IsVirtualVhdx    = $isVhdx
             IsSystemDrive    = $isSysDrive
         }
-    }
+    })
 
     # Order thin/virtual VHDX drives before physical host SSDs so freed VHDX slabs propagate down in one pass
-    return @($results | Sort-Object `
-        @{ Expression = { $_.IsVirtualVhdx }; Descending = $true }, `
-        @{ Expression = { $_.IsSystemDrive }; Descending = $true }, `
-        @{ Expression = { $_.DriveLetter };   Ascending  = $true })
+    return @($results | Sort-Object -Property @(
+        @{ Expression = { $_.IsVirtualVhdx }; Descending = $true },
+        @{ Expression = { $_.IsSystemDrive }; Descending = $true },
+        @{ Expression = { $_.DriveLetter };   Ascending  = $true }
+    ))
 }
 
 function Invoke-SafeFolderSweep {
@@ -2154,14 +2487,14 @@ function Invoke-SafeFolderSweep {
     )
 
     $excludedPathSet = @{}
-    foreach ($ep in @($ExcludeFilePaths)) {
-        if (-not [string]::IsNullOrWhiteSpace($ep)) {
-            try { $excludedPathSet[[System.IO.Path]::GetFullPath($ep).ToLowerInvariant()] = $true } catch {}
+    foreach ($exclPath in @($ExcludeFilePaths)) {
+        if (-not [string]::IsNullOrWhiteSpace($exclPath)) {
+            try { $excludedPathSet[[System.IO.Path]::GetFullPath($exclPath).ToLowerInvariant()] = $true } catch { <# Ignore malformed exclusion path. #> }
         }
     }
     foreach ($activePath in @($PSCommandPath, $script:LogFile)) {
         if (-not [string]::IsNullOrWhiteSpace($activePath)) {
-            try { $excludedPathSet[[System.IO.Path]::GetFullPath($activePath).ToLowerInvariant()] = $true } catch {}
+            try { $excludedPathSet[[System.IO.Path]::GetFullPath($activePath).ToLowerInvariant()] = $true } catch { <# Ignore non-filesystem path. #> }
         }
     }
 
@@ -2234,7 +2567,7 @@ function Invoke-SafeFolderSweep {
             }
 
             $fileLen = [int64]0
-            try { $fileLen = $file.Length } catch {}
+            try { $fileLen = $file.Length } catch { <# File may have vanished between enumeration and length check. #> }
 
             try {
                 if ($file.IsReadOnly) {
@@ -2271,15 +2604,15 @@ function Invoke-SafeFolderSweep {
 
     # Remove empty subdirectories strictly bottom-up
     foreach ($entry in ($visitedDirs | Sort-Object { $_.Info.FullName.Length } -Descending)) {
-        $d = $entry.Info
+        $dirEntry = $entry.Info
         try {
-            if (-not (Test-Path -LiteralPath $d.FullName)) { continue }
+            if (-not (Test-Path -LiteralPath $dirEntry.FullName)) { continue }
             if ($null -ne $OlderThan -and $entry.OrigLastWrite -ge $OlderThan) { continue }
-            if ($d.GetFileSystemInfos().Count -eq 0) {
-                if (($d.Attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
-                    $d.Attributes = ($d.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly))
+            if ($dirEntry.GetFileSystemInfos().Count -eq 0) {
+                if (($dirEntry.Attributes -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+                    $dirEntry.Attributes = ($dirEntry.Attributes -band (-bnot [System.IO.FileAttributes]::ReadOnly))
                 }
-                $d.Delete($false)
+                $dirEntry.Delete($false)
                 $deletedDirs++
             }
         } catch {
@@ -2404,7 +2737,7 @@ function Test-IsEligibleUserProfileEntry {
 
 function Get-LocalUserProfileRoots {
     $currentSid = ""
-    try { $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value } catch {}
+    try { $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value } catch { <# Best-effort current SID lookup. #> }
 
     $desktopSid = ""
     $desktopUser = Get-InteractiveDesktopUser
@@ -2412,27 +2745,28 @@ function Get-LocalUserProfileRoots {
         try {
             $ntAcct = New-Object System.Security.Principal.NTAccount($desktopUser)
             $desktopSid = $ntAcct.Translate([System.Security.Principal.SecurityIdentifier]).Value
-        } catch {}
+        } catch {
+            # Interactive desktop account name may not resolve to a local SID (e.g. disconnected session).
+        }
     }
 
     $activeProfileNorm = ""
     if ($env:USERPROFILE) {
-        try { $activeProfileNorm = [System.IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\', '/').ToLowerInvariant() } catch {}
+        try { $activeProfileNorm = [System.IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\', '/').ToLowerInvariant() } catch { <# Ignore invalid USERPROFILE path. #> }
     }
 
     $seen = @{}
-    $results = @()
-
+    $results = New-Object System.Collections.Generic.List[object]
     $profileListPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList"
     if (Test-Path -LiteralPath $profileListPath) {
         $subKeys = @(Get-ChildItem -LiteralPath $profileListPath -ErrorAction SilentlyContinue)
-        foreach ($sk in $subKeys) {
-            $props = Get-ItemProperty -LiteralPath $sk.PSPath -ErrorAction SilentlyContinue
+        foreach ($subKey in $subKeys) {
+            $props = Get-ItemProperty -LiteralPath $subKey.PSPath -ErrorAction SilentlyContinue
             if (-not $props) { continue }
             $specVal = if ($null -ne $props.Special) { [int]$props.Special } else { 0 }
             $imgPath = if ($props.ProfileImagePath) { [string]$props.ProfileImagePath } else { "" }
 
-            $check = Test-IsEligibleUserProfileEntry -Sid $sk.PSChildName -RawProfilePath $imgPath -Special $specVal
+            $check = Test-IsEligibleUserProfileEntry -Sid $subKey.PSChildName -RawProfilePath $imgPath -Special $specVal
             if (-not $check.Eligible) { continue }
 
             $normKey = $check.ProfilePath.ToLowerInvariant()
@@ -2443,12 +2777,12 @@ function Get-LocalUserProfileRoots {
                         ($desktopSid -and ($check.Sid -ieq $desktopSid)) -or
                         ($activeProfileNorm -and ($normKey -eq $activeProfileNorm))
 
-            $results += [PSCustomObject]@{
+            $results.Add([PSCustomObject]@{
                 Sid          = $check.Sid
                 ProfilePath  = $check.ProfilePath
                 ProfileName  = $check.ProfileName
                 IsActiveUser = [bool]$isActive
-            }
+            })
         }
     }
 
@@ -2458,17 +2792,17 @@ function Get-LocalUserProfileRoots {
             $fbKey = $fallbackCheck.ProfilePath.ToLowerInvariant()
             if (-not $seen.ContainsKey($fbKey)) {
                 $seen[$fbKey] = $true
-                $results += [PSCustomObject]@{
+                $results.Add([PSCustomObject]@{
                     Sid          = if ($currentSid) { $currentSid } else { "CurrentUser" }
                     ProfilePath  = $fallbackCheck.ProfilePath
                     ProfileName  = $fallbackCheck.ProfileName
                     IsActiveUser = $true
-                }
+                })
             }
         }
     }
 
-    return @($results)
+    return @($results.ToArray())
 }
 
 function Build-MultiProfileTempSweepTargets {
@@ -2590,16 +2924,20 @@ function Invoke-StalePrintSpoolerCleanup {
     }
 
     $allFiles = @()
-    try { $allFiles = @($dirInfo.GetFiles()) } catch {}
+    try {
+        $allFiles = @($dirInfo.GetFiles())
+    } catch {
+        # Spool directory may be momentarily inaccessible; return 0 stale files safely.
+    }
 
     $staleFiles  = New-Object System.Collections.Generic.List[System.IO.FileInfo]
     $recentCount = 0
 
-    foreach ($f in $allFiles) {
-        if (($f.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
-        if ($f.Extension -notmatch '^\.(?i)(spl|shd|tmp)$') { continue }
-        if ($f.LastWriteTime -lt $OlderThan) {
-            $staleFiles.Add($f) | Out-Null
+    foreach ($spoolFile in $allFiles) {
+        if (($spoolFile.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+        if ($spoolFile.Extension -notmatch '^\.(?i)(spl|shd|tmp)$') { continue }
+        if ($spoolFile.LastWriteTime -lt $OlderThan) {
+            $staleFiles.Add($spoolFile) | Out-Null
         } else {
             $recentCount++
         }
@@ -2633,17 +2971,19 @@ function Invoke-StalePrintSpoolerCleanup {
                 $spoolSvc.Refresh()
                 $spoolSvc.WaitForStatus("Stopped", [TimeSpan]::FromSeconds(15))
                 $spoolerCycled = $true
-            } catch {}
+            } catch {
+                # Spooler stop is best-effort; still attempt deleting unlocked stale files below.
+            }
         }
 
-        foreach ($f in $staleFiles) {
-            $len = [int64]0
-            try { $len = $f.Length } catch {}
+        foreach ($spoolFile in $staleFiles) {
+            $fileBytes = [int64]0
+            try { $fileBytes = $spoolFile.Length } catch { <# Ignore vanished file before delete. #> }
             try {
-                if ($f.IsReadOnly) { $f.IsReadOnly = $false }
-                $f.Delete()
+                if ($spoolFile.IsReadOnly) { $spoolFile.IsReadOnly = $false }
+                $spoolFile.Delete()
                 $deletedFiles++
-                $deletedBytes += $len
+                $deletedBytes += $fileBytes
             } catch {
                 $skippedLocked++
             }
@@ -2715,18 +3055,18 @@ function Invoke-AbandonedBitsCleanup {
 
     $removedCount = 0
     $failedCount  = 0
-    $removedNames = @()
+    $removedNames = New-Object System.Collections.Generic.List[string]
 
     foreach ($job in $jobs) {
         $stateStr = [string]$job.JobState
-        $ts = $null
+        $jobTimestamp = $null
         if ($null -ne $job.ModificationTime -and [datetime]$job.ModificationTime -gt [datetime]::MinValue.AddYears(1)) {
-            $ts = [datetime]$job.ModificationTime
+            $jobTimestamp = [datetime]$job.ModificationTime
         } elseif ($null -ne $job.CreationTime -and [datetime]$job.CreationTime -gt [datetime]::MinValue.AddYears(1)) {
-            $ts = [datetime]$job.CreationTime
+            $jobTimestamp = [datetime]$job.CreationTime
         }
 
-        if (-not (Test-IsAbandonedBitsJob -JobState $stateStr -Timestamp $ts -ReferenceTime $ReferenceTime)) {
+        if (-not (Test-IsAbandonedBitsJob -JobState $stateStr -Timestamp $jobTimestamp -ReferenceTime $ReferenceTime)) {
             continue
         }
 
@@ -2734,7 +3074,7 @@ function Invoke-AbandonedBitsCleanup {
         try {
             Remove-BitsTransfer -BitsJob $job -ErrorAction Stop
             $removedCount++
-            $removedNames += "$disp ($stateStr)"
+            $removedNames.Add("$disp ($stateStr)")
         } catch {
             $failedCount++
         }
@@ -2746,7 +3086,7 @@ function Invoke-AbandonedBitsCleanup {
         InspectedJobs = $jobs.Count
         RemovedJobs   = $removedCount
         FailedJobs    = $failedCount
-        RemovedNames  = $removedNames
+        RemovedNames  = @($removedNames.ToArray())
     }
 }
 
@@ -2788,45 +3128,22 @@ function Invoke-BoundedWslCommand {
         [int]$TimeoutSeconds = 30
     )
 
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $WslPath
-    $psi.Arguments = $Arguments
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardInput = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.CreateNoWindow = $true
-    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
-    $psi.EnvironmentVariables["WSL_UTF8"] = "1"
-
-    $proc = New-Object System.Diagnostics.Process
-    $proc.StartInfo = $psi
-    $proc.Start() | Out-Null
-    try { $proc.StandardInput.Close() } catch {}
-
-    $outTask = $proc.StandardOutput.ReadToEndAsync()
-    $errTask = $proc.StandardError.ReadToEndAsync()
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $timedOut = $false
-
-    try {
-        while (-not $proc.WaitForExit(500)) {
-            if ($sw.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
-                $timedOut = $true
-                try { $proc.Kill() } catch {}
-                break
-            }
-        }
-        if ($timedOut) {
-            return [PSCustomObject]@{ TimedOut = $true; ExitCode = -1; Output = "" }
-        }
-        $outStr = (($outTask.GetAwaiter().GetResult() + "`n" + $errTask.GetAwaiter().GetResult()) -replace "`0", "").Trim()
-        return [PSCustomObject]@{ TimedOut = $false; ExitCode = [int]$proc.ExitCode; Output = $outStr }
-    } finally {
-        $sw.Stop()
-        $proc.Dispose()
+    $procParams = @{
+        FilePath             = $WslPath
+        Arguments            = $Arguments
+        TimeoutSeconds       = $TimeoutSeconds
+        PollIntervalMs       = 500
+        CloseStandardInput   = $true
+        UseUtf8Output        = $true
+        StripNullChars       = $true
+        EnvironmentVariables = @{ WSL_UTF8 = "1" }
     }
+    $run = Invoke-BoundedProcess @procParams
+    if ($run.TimedOut) {
+        return [PSCustomObject]@{ TimedOut = $true; ExitCode = -1; Output = "" }
+    }
+    $outStr = ($run.StdOut + "`n" + $run.StdErr).Trim()
+    return [PSCustomObject]@{ TimedOut = $false; ExitCode = $run.ExitCode; Output = $outStr }
 }
 
 function Parse-DismAnalyzeOutput {
@@ -2890,7 +3207,9 @@ function Get-WslVersionState {
         try {
             $pkg = Get-AppxPackage -Name "MicrosoftCorporationII.WindowsSubsystemForLinux" -ErrorAction SilentlyContinue | Select-Object -First 1
             if ($pkg) { $hasWslPkg = $true }
-        } catch {}
+        } catch {
+            # AppX query can fail in restricted contexts; rely on registry/service checks above.
+        }
     }
 
     if ((-not $hasLxssReg) -and (-not $hasWslSvc) -and (-not $hasWslPkg)) {
@@ -2905,50 +3224,19 @@ function Get-WslVersionState {
     }
 
     try {
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $wslExe
-        $psi.Arguments = "--version"
-        $psi.UseShellExecute = $false
-        $psi.RedirectStandardInput = $true
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-        $psi.CreateNoWindow = $true
-        $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-        $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
-        $psi.EnvironmentVariables["WSL_UTF8"] = "1"
-
-        $proc = New-Object System.Diagnostics.Process
-        $proc.StartInfo = $psi
-        $proc.Start() | Out-Null
-        try { $proc.StandardInput.Close() } catch {}
-
-        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
-        $stderrTask = $proc.StandardError.ReadToEndAsync()
-        $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $timedOut = $false
-        $stdout = ""
-        $code = -1
-
-        try {
-            while (-not $proc.WaitForExit(500)) {
-                if ($sw.Elapsed.TotalSeconds -ge 15) {
-                    $timedOut = $true
-                    try { $proc.Kill() } catch {}
-                    break
-                }
-            }
-            if (-not $timedOut) {
-                $stdout = if ($stdoutTask.Wait(3000)) { ($stdoutTask.GetAwaiter().GetResult() -replace "`0", "").Trim() } else { "" }
-                $null   = if ($stderrTask.Wait(3000)) { $stderrTask.GetAwaiter().GetResult() } else { "" }
-                $code   = [int]$proc.ExitCode
-            }
-        } finally {
-            $sw.Stop()
-            try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
-            $proc.Dispose()
+        $wslVerParams = @{
+            FilePath             = $wslExe
+            Arguments            = "--version"
+            TimeoutSeconds       = 15
+            PollIntervalMs       = 500
+            CloseStandardInput   = $true
+            UseUtf8Output        = $true
+            StripNullChars       = $true
+            EnvironmentVariables = @{ WSL_UTF8 = "1" }
         }
+        $run = Invoke-BoundedProcess @wslVerParams
 
-        if ($timedOut) {
+        if ($run.TimedOut) {
             return [PSCustomObject]@{
                 Installed     = $false
                 WslPath       = $wslExe
@@ -2958,6 +3246,9 @@ function Get-WslVersionState {
                 RawOutput     = "Timed out after 15s"
             }
         }
+
+        $stdout = $run.StdOut.Trim()
+        $code   = $run.ExitCode
 
         $wslVer = $null
         $kernVer = $null
@@ -3062,7 +3353,7 @@ function Get-RegisteredWslDistros {
     )
 
     $currentSid = ""
-    try { $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value } catch {}
+    try { $currentSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value } catch { <# Best-effort current SID lookup. #> }
 
     $lxssRoots = New-Object System.Collections.Generic.List[object]
     if (Test-Path -LiteralPath "HKCU:\Software\Microsoft\Windows\CurrentVersion\Lxss") {
@@ -3082,11 +3373,13 @@ function Get-RegisteredWslDistros {
                     $lxssRoots.Add([PSCustomObject]@{ Path = $candLxss; Sid = $sidName; IsCurrentUser = $false }) | Out-Null
                 }
             }
-        } catch {}
+        } catch {
+            # Best-effort HKEY_USERS hive scan for secondary user WSL registrations.
+        }
     }
 
     $seenKeys = @{}
-    $distros  = @()
+    $distros  = New-Object System.Collections.Generic.List[object]
     $profileBySid = @{}
     try {
         foreach ($skProf in @(Get-ChildItem -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList" -ErrorAction SilentlyContinue)) {
@@ -3095,7 +3388,9 @@ function Get-RegisteredWslDistros {
                 $profileBySid[$skProf.PSChildName.ToLowerInvariant()] = [Environment]::ExpandEnvironmentVariables(([string]$pProps.ProfileImagePath).Trim())
             }
         }
-    } catch {}
+    } catch {
+        # Best-effort SID-to-profile mapping for expanding secondary-user WSL base paths.
+    }
 
     foreach ($root in $lxssRoots) {
         $ownerProfPath = ""
@@ -3103,9 +3398,9 @@ function Get-RegisteredWslDistros {
             $ownerProfPath = $profileBySid[$root.Sid.ToLowerInvariant()]
         }
         $subKeys = @(Get-ChildItem -LiteralPath $root.Path -ErrorAction SilentlyContinue)
-        foreach ($sk in $subKeys) {
-            if ($sk.PSChildName -notmatch '^\{[0-9A-Fa-f\-]+\}$') { continue }
-            $props = Get-ItemProperty -LiteralPath $sk.PSPath -ErrorAction SilentlyContinue
+        foreach ($distroKey in $subKeys) {
+            if ($distroKey.PSChildName -notmatch '^\{[0-9A-Fa-f\-]+\}$') { continue }
+            $props = Get-ItemProperty -LiteralPath $distroKey.PSPath -ErrorAction SilentlyContinue
             if (-not $props -or [string]::IsNullOrWhiteSpace($props.DistributionName)) { continue }
 
             $verVal   = if ($null -ne $props.Version) { [int]$props.Version } else { 2 }
@@ -3113,25 +3408,27 @@ function Get-RegisteredWslDistros {
             $vhdName  = if ($props.VhdFileName)       { [string]$props.VhdFileName } else { "ext4.vhdx" }
             $rawBase  = if ($props.BasePath)          { [string]$props.BasePath } else { "" }
 
-            $rec = ConvertTo-WslDistroRecord `
-                -DistroGuid $sk.PSChildName `
-                -DistroName ([string]$props.DistributionName) `
-                -RawBasePath $rawBase `
-                -VhdFileName $vhdName `
-                -Version $verVal `
-                -Flags $flagsVal `
-                -OwnerSid $root.Sid `
-                -OwnerProfilePath $ownerProfPath
+            $distroParams = @{
+                DistroGuid       = $distroKey.PSChildName
+                DistroName       = [string]$props.DistributionName
+                RawBasePath      = $rawBase
+                VhdFileName      = $vhdName
+                Version          = $verVal
+                Flags            = $flagsVal
+                OwnerSid         = $root.Sid
+                OwnerProfilePath = $ownerProfPath
+            }
+            $rec = ConvertTo-WslDistroRecord @distroParams
 
             $dedupKey = if ($rec.VhdxPath) { $rec.VhdxPath.ToLowerInvariant() } else { ("{0}|{1}" -f $root.Sid, $rec.Name).ToLowerInvariant() }
             if (-not $seenKeys.ContainsKey($dedupKey)) {
                 $seenKeys[$dedupKey] = $true
-                $distros += $rec
+                $distros.Add($rec)
             }
         }
     }
 
-    return @($distros)
+    return @($distros.ToArray())
 }
 
 function ConvertFrom-SystemRestoreCreationTime {
@@ -3151,15 +3448,17 @@ function ConvertFrom-SystemRestoreCreationTime {
         if ("System.Management.ManagementDateTimeConverter" -as [type]) {
             return [System.Management.ManagementDateTimeConverter]::ToDateTime($str)
         }
-    } catch {}
+    } catch {
+        # Input is not a DMTF datetime; fall through to ISO/standard parsing below.
+    }
 
     if ($str -match '^(\d{14})\.\d{6}([+-]\d{3})$') {
-        try {
-            $baseDt = [datetime]::ParseExact($Matches[1], "yyyyMMddHHmmss", [System.Globalization.CultureInfo]::InvariantCulture)
+        $baseDt = [datetime]::MinValue
+        if ([datetime]::TryParseExact($Matches[1], "yyyyMMddHHmmss", [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$baseDt)) {
             $offsetMin = [int]$Matches[2]
             $utcDt = [datetime]::SpecifyKind($baseDt.AddMinutes(-$offsetMin), [System.DateTimeKind]::Utc)
             return $utcDt.ToLocalTime()
-        } catch {}
+        }
     }
 
     $parsed = [datetime]::MinValue
@@ -3312,34 +3611,38 @@ function Get-RecentSystemRestorePoint {
             StartTime    = $since
         } -MaxEvents 10 -ErrorAction SilentlyContinue)
 
-        foreach ($ev in $srEvents) {
-            if ($null -eq $ev.TimeCreated) { continue }
-            $dt = [datetime]$ev.TimeCreated
-            if ($null -eq $newestDt -or $dt -gt $newestDt) {
-                $newestDt = $dt
+        foreach ($srEvent in $srEvents) {
+            if ($null -eq $srEvent.TimeCreated) { continue }
+            $eventTime = [datetime]$srEvent.TimeCreated
+            if ($null -eq $newestDt -or $eventTime -gt $newestDt) {
+                $newestDt = $eventTime
                 $descVal  = ""
-                if ($ev.Properties -and $ev.Properties.Count -ge 2 -and $ev.Properties[1].Value) {
-                    $descVal = ([string]$ev.Properties[1].Value).Trim()
-                } elseif ($ev.Message -and $ev.Message -match 'Description\s*=\s*([^\)\r\n]+)') {
+                if ($srEvent.Properties -and $srEvent.Properties.Count -ge 2 -and $srEvent.Properties[1].Value) {
+                    $descVal = ([string]$srEvent.Properties[1].Value).Trim()
+                } elseif ($srEvent.Message -and $srEvent.Message -match 'Description\s*=\s*([^\)\r\n]+)') {
                     $descVal = $Matches[1].Trim()
                 }
                 $newestDesc = if ($descVal) { $descVal } else { "System Restore Point" }
             }
         }
-    } catch {}
+    } catch {
+        # Event Log query failed or returned no matching events; fall back to WMI below.
+    }
 
     # 2. Secondary fallback: WMI root\default:SystemRestore (if Application Event Log was cleared)
     if ($null -eq $newestDt) {
         try {
             $existingPoints = @(Get-CimInstance -Namespace "root/default" -ClassName "SystemRestore" -ErrorAction Stop)
-            foreach ($rp in $existingPoints) {
-                $dt = ConvertFrom-SystemRestoreCreationTime -RawCreationTime $rp.CreationTime
-                if ($null -ne $dt -and ($null -eq $newestDt -or $dt -gt $newestDt)) {
-                    $newestDt   = $dt
-                    $newestDesc = if ($rp.Description) { ([string]$rp.Description).Trim() } else { "Restore Point #$($rp.SequenceNumber)" }
+            foreach ($restorePoint in $existingPoints) {
+                $pointTime = ConvertFrom-SystemRestoreCreationTime -RawCreationTime $restorePoint.CreationTime
+                if ($null -ne $pointTime -and ($null -eq $newestDt -or $pointTime -gt $newestDt)) {
+                    $newestDt   = $pointTime
+                    $newestDesc = if ($restorePoint.Description) { ([string]$restorePoint.Description).Trim() } else { "Restore Point #$($restorePoint.SequenceNumber)" }
                 }
             }
-        } catch {}
+        } catch {
+            # WMI root/default:SystemRestore can fail on Windows 11 26H1; treat as no recent point found.
+        }
     }
 
     if ($null -eq $newestDt) {
@@ -3410,7 +3713,9 @@ function Invoke-PreRunSystemRestorePoint {
         } finally {
             $sppClientsKey.Dispose()
         }
-    } catch {}
+    } catch {
+        # Best-effort SPP\Clients registry check; SRSetRestorePointW validates System Protection authoritatively.
+    }
 
     # 4. Free-space safety guard (< 4 GB on system drive)
     $freeBytes = Get-SystemDriveFreeBytes
@@ -3467,13 +3772,17 @@ function Invoke-PreRunSystemRestorePoint {
                 if ($ex -and $ex.ErrorData -and $ex.ErrorData.CimInstanceProperties["error_Code"]) {
                     $cimCode = [int64]$ex.ErrorData.CimInstanceProperties["error_Code"].Value
                 }
-            } catch {}
-            return (Classify-SystemRestoreCreateOutcome `
-                -Description $Description `
-                -ExceptionMessage $(if ($ex) { $ex.Message } else { "$errRec" }) `
-                -HResult $hrVal `
-                -FullyQualifiedErrorId $fqid `
-                -CimErrorCode $cimCode)
+            } catch {
+                # Optional CIM error_Code extraction; HResult and message still classify the outcome.
+            }
+            $outcomeParams = @{
+                Description           = $Description
+                ExceptionMessage      = if ($ex) { $ex.Message } else { "$errRec" }
+                HResult               = $hrVal
+                FullyQualifiedErrorId = $fqid
+                CimErrorCode          = $cimCode
+            }
+            return (Classify-SystemRestoreCreateOutcome @outcomeParams)
         }
     }
 }
@@ -3560,10 +3869,8 @@ function Invoke-WindowsTimeSync {
     }
 
     $isDomainJoined = $false
-    try {
-        $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue
-        if ($cs -and $cs.PartOfDomain) { $isDomainJoined = $true }
-    } catch {}
+    $compSys = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue
+    if ($compSys -and $compSys.PartOfDomain) { $isDomainJoined = $true }
 
     $w32Exe = Join-Path -Path $env:SystemRoot -ChildPath "System32\w32tm.exe"
     if (-not (Test-Path -LiteralPath $w32Exe)) { $w32Exe = "w32tm.exe" }
@@ -3574,44 +3881,22 @@ function Invoke-WindowsTimeSync {
 
     $RunW32tm = {
         param([string]$ArgLine)
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $w32Exe
-        $psi.Arguments = $ArgLine
-        $psi.UseShellExecute = $false
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-        $psi.CreateNoWindow = $true
-
-        $proc = New-Object System.Diagnostics.Process
-        $proc.StartInfo = $psi
-        $proc.Start() | Out-Null
-        $outTask = $proc.StandardOutput.ReadToEndAsync()
-        $errTask = $proc.StandardError.ReadToEndAsync()
-        $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $nextBeat = 10
-        $timedOut = $false
-
-        try {
-            while (-not $proc.WaitForExit(1000)) {
-                if ((Get-Date) -ge $deadline) {
-                    $timedOut = $true
-                    try { $proc.Kill() } catch {}
-                    break
-                }
-                if ($sw.Elapsed.TotalSeconds -ge $nextBeat) {
-                    Write-Host (" -> Waiting for Windows Time resync ({0}s elapsed)..." -f [int]$sw.Elapsed.TotalSeconds) -ForegroundColor Gray
-                    $nextBeat += 10
-                }
+        $w32Params = @{
+            FilePath                 = $w32Exe
+            Arguments                = $ArgLine
+            Deadline                 = $deadline
+            HeartbeatIntervalSeconds = 10
+            OnHeartbeat              = {
+                param($elapsed)
+                Write-Host (" -> Waiting for Windows Time resync ({0}s elapsed)..." -f [int]$elapsed.TotalSeconds) -ForegroundColor Gray
             }
-            if ($timedOut) {
-                return [PSCustomObject]@{ TimedOut = $true; ExitCode = -1; Output = "" }
-            }
-            $combined = (($outTask.GetAwaiter().GetResult() + "`n" + $errTask.GetAwaiter().GetResult()) -replace "(\r?\n)+", " ").Trim()
-            return [PSCustomObject]@{ TimedOut = $false; ExitCode = [int]$proc.ExitCode; Output = $combined }
-        } finally {
-            $sw.Stop()
-            $proc.Dispose()
         }
+        $run = Invoke-BoundedProcess @w32Params
+        if ($run.TimedOut) {
+            return [PSCustomObject]@{ TimedOut = $true; ExitCode = -1; Output = "" }
+        }
+        $combined = (($run.StdOut + "`n" + $run.StdErr) -replace "(\r?\n)+", " ").Trim()
+        return [PSCustomObject]@{ TimedOut = $false; ExitCode = $run.ExitCode; Output = $combined }
     }
 
     $res = & $RunW32tm -ArgLine $syncArgs
@@ -3754,46 +4039,15 @@ function Get-DismHealthState {
     param ([int]$TimeoutSeconds = 60)
     # Uses native dism.exe /CheckHealth /English instead of the Dism PowerShell module
     # so it works reliably on both x64 and ARM64 in PowerShell 5.1 and PowerShell 7.
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = "dism.exe"
-    $psi.Arguments = "/Online /Cleanup-Image /CheckHealth /English"
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.CreateNoWindow = $true
-
-    $proc = New-Object System.Diagnostics.Process
-    $proc.StartInfo = $psi
-    $proc.Start() | Out-Null
-
-    $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
-    $stderrTask = $proc.StandardError.ReadToEndAsync()
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $timedOut = $false
-    $stdout = ""
-    $stderr = ""
-    $exitCode = -1
-
-    try {
-        while (-not $proc.WaitForExit(500)) {
-            if ($sw.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
-                $timedOut = $true
-                try { $proc.Kill() } catch {}
-                break
-            }
-        }
-        if (-not $timedOut) {
-            $stdout = if ($stdoutTask.Wait(5000)) { $stdoutTask.GetAwaiter().GetResult() } else { "" }
-            $stderr = if ($stderrTask.Wait(5000)) { $stderrTask.GetAwaiter().GetResult() } else { "" }
-            $exitCode = [int]$proc.ExitCode
-        }
-    } finally {
-        $sw.Stop()
-        try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
-        $proc.Dispose()
+    $dismParams = @{
+        FilePath       = "dism.exe"
+        Arguments      = "/Online /Cleanup-Image /CheckHealth /English"
+        TimeoutSeconds = $TimeoutSeconds
+        PollIntervalMs = 500
     }
+    $run = Invoke-BoundedProcess @dismParams
 
-    if ($timedOut) {
+    if ($run.TimedOut) {
         return [PSCustomObject]@{
             State     = "Unknown"
             ExitCode  = -1
@@ -3802,26 +4056,26 @@ function Get-DismHealthState {
         }
     }
 
-    $state = Parse-DismCheckHealthOutput -OutputText $stdout
+    $state = Parse-DismCheckHealthOutput -OutputText $run.StdOut
     return [PSCustomObject]@{
         State     = $state
-        ExitCode  = $exitCode
-        RawOutput = $stdout.Trim()
-        StdErr    = $stderr.Trim()
+        ExitCode  = $run.ExitCode
+        RawOutput = $run.StdOut.Trim()
+        StdErr    = $run.StdErr.Trim()
     }
 }
 
 function Parse-DismWimInfoOutput {
     param ([string]$OutputText)
 
-    $images = @()
-    if ([string]::IsNullOrWhiteSpace($OutputText)) { return $images }
+    $images = New-Object System.Collections.Generic.List[object]
+    if ([string]::IsNullOrWhiteSpace($OutputText)) { return @() }
 
     $current = $null
     foreach ($rawLine in ($OutputText -split "`r?`n")) {
         $line = $rawLine.Trim()
         if ($line -match '^Index\s*:\s*(\d+)$') {
-            if ($current) { $images += $current }
+            if ($current) { $images.Add($current) }
             $current = [PSCustomObject]@{
                 ImageIndex = [int]$Matches[1]
                 ImageName  = ""
@@ -3833,8 +4087,8 @@ function Parse-DismWimInfoOutput {
             $current.ImageSize = $Matches[1].Trim()
         }
     }
-    if ($current) { $images += $current }
-    return $images
+    if ($current) { $images.Add($current) }
+    return @($images.ToArray())
 }
 
 function Get-DismWimImages {
@@ -3844,53 +4098,22 @@ function Get-DismWimImages {
         [int]$TimeoutSeconds = 60
     )
 
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = "dism.exe"
-    $psi.Arguments = "/Get-WimInfo /WimFile:`"$ImagePath`" /English"
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.CreateNoWindow = $true
-
-    $proc = New-Object System.Diagnostics.Process
-    $proc.StartInfo = $psi
-    $proc.Start() | Out-Null
-
-    $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
-    $stderrTask = $proc.StandardError.ReadToEndAsync()
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $timedOut = $false
-    $stdout = ""
-    $stderr = ""
-    $exitCode = -1
-
-    try {
-        while (-not $proc.WaitForExit(500)) {
-            if ($sw.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
-                $timedOut = $true
-                try { $proc.Kill() } catch {}
-                break
-            }
-        }
-        if (-not $timedOut) {
-            $stdout = if ($stdoutTask.Wait(5000)) { $stdoutTask.GetAwaiter().GetResult() } else { "" }
-            $stderr = if ($stderrTask.Wait(5000)) { $stderrTask.GetAwaiter().GetResult() } else { "" }
-            $exitCode = [int]$proc.ExitCode
-        }
-    } finally {
-        $sw.Stop()
-        try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
-        $proc.Dispose()
+    $wimParams = @{
+        FilePath       = "dism.exe"
+        Arguments      = "/Get-WimInfo /WimFile:`"$ImagePath`" /English"
+        TimeoutSeconds = $TimeoutSeconds
+        PollIntervalMs = 500
     }
+    $run = Invoke-BoundedProcess @wimParams
 
-    if ($timedOut) {
+    if ($run.TimedOut) {
         throw "dism.exe /Get-WimInfo timed out after $TimeoutSeconds seconds."
     }
-    if ($exitCode -ne 0) {
-        throw "dism.exe /Get-WimInfo failed with exit code $exitCode ($($stderr.Trim()))."
+    if ($run.ExitCode -ne 0) {
+        throw "dism.exe /Get-WimInfo failed with exit code $($run.ExitCode) ($($run.StdErr.Trim()))."
     }
 
-    return @(Parse-DismWimInfoOutput -OutputText $stdout)
+    return @(Parse-DismWimInfoOutput -OutputText $run.StdOut)
 }
 
 function Get-WindowsUpdateBlockReason {
@@ -3910,15 +4133,13 @@ function Get-WindowsUpdateBlockReason {
     $uxSettingsPath = "HKLM:\SOFTWARE\Microsoft\WindowsUpdate\UX\Settings"
     $pauseKeys = @("PauseUpdatesExpiryTime", "PauseQualityUpdatesEndTime", "PauseFeatureUpdatesEndTime")
     $pausedUntil = $null
-    foreach ($k in $pauseKeys) {
-        $expiry = (Get-ItemProperty -Path $uxSettingsPath -Name $k -ErrorAction SilentlyContinue).$k
+    foreach ($pauseKey in $pauseKeys) {
+        $expiry = (Get-ItemProperty -Path $uxSettingsPath -Name $pauseKey -ErrorAction SilentlyContinue).$pauseKey
         if ($expiry) {
-            try {
-                $dt = [datetime]$expiry
-                if ($dt -gt (Get-Date)) {
-                    if ($null -eq $pausedUntil -or $dt -gt $pausedUntil) { $pausedUntil = $dt }
-                }
-            } catch {}
+            $parsedExpiry = [datetime]::MinValue
+            if ([datetime]::TryParse([string]$expiry, [ref]$parsedExpiry) -and $parsedExpiry -gt (Get-Date)) {
+                if ($null -eq $pausedUntil -or $parsedExpiry -gt $pausedUntil) { $pausedUntil = $parsedExpiry }
+            }
         }
     }
     if ($pausedUntil) {
@@ -3944,19 +4165,24 @@ function Get-LocalizedYesChar {
 }
 
 function Get-PendingRebootStatus {
-    $reasons = @($Global:RebootReasons)
+    $reasons = New-Object System.Collections.Generic.List[string]
+    foreach ($existingReason in @($Global:RebootReasons)) {
+        if (-not [string]::IsNullOrWhiteSpace($existingReason)) { $reasons.Add([string]$existingReason) }
+    }
     if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending") {
-        $reasons += "Windows Component Based Servicing (CBS) has a pending reboot"
+        $reasons.Add("Windows Component Based Servicing (CBS) has a pending reboot")
     }
     if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired") {
-        $reasons += "Windows Update has a pending reboot"
+        $reasons.Add("Windows Update has a pending reboot")
     }
     try {
         $wuSysInfo = New-Object -ComObject Microsoft.Update.SystemInfo
         if ($wuSysInfo.RebootRequired) {
-            $reasons += "Windows Update SystemInfo reports a reboot is required"
+            $reasons.Add("Windows Update SystemInfo reports a reboot is required")
         }
-    } catch {}
+    } catch {
+        # Best-effort COM probe; registry checks above remain authoritative.
+    }
     $uniqueReasons = @($reasons | Select-Object -Unique)
     return [PSCustomObject]@{
         Needed  = ($uniqueReasons.Count -gt 0)
@@ -4035,7 +4261,9 @@ function Restore-ConsoleQuickEdit {
     if ($State -and $State.Changed) {
         try {
             [ConsoleQuickEditHelper]::TryRestoreMode([uint32]$State.OriginalMode) | Out-Null
-        } catch {}
+        } catch {
+            # Best-effort console mode restore on exit.
+        }
     }
 }
 
@@ -4053,20 +4281,22 @@ function Disable-UnattendedWakeLock {
         if ("ConsoleQuickEditHelper" -as [type]) {
             [ConsoleQuickEditHelper]::TryAllowSleep() | Out-Null
         }
-    } catch {}
+    } catch {
+        # Best-effort wake lock release on exit.
+    }
 }
 
 function Test-IsServicingRebootPending {
-    $reasons = @()
+    $reasons = New-Object System.Collections.Generic.List[string]
     if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending") {
-        $reasons += "CBS RebootPending"
+        $reasons.Add("CBS RebootPending")
     }
     if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired") {
-        $reasons += "Windows Update RebootRequired"
+        $reasons.Add("Windows Update RebootRequired")
     }
-    foreach ($r in @($Global:RebootReasons)) {
-        if ($r -match 'Windows Update requires a reboot') {
-            $reasons += "Windows Update installed in current run requires reboot"
+    foreach ($reason in @($Global:RebootReasons)) {
+        if ($reason -match 'Windows Update requires a reboot') {
+            $reasons.Add("Windows Update installed in current run requires reboot")
             break
         }
     }
@@ -4079,7 +4309,7 @@ function Test-IsServicingRebootPending {
 
 function Resolve-DefenderMpCmdRunPath {
     # Locate newest valid MpCmdRun.exe (ignoring non-version folders like CurrentVersion unless MpCmdRun.exe exists inside)
-    $mpCmdCandidates = @()
+    $mpCmdCandidates = New-Object System.Collections.Generic.List[string]
     if ($env:ProgramData) {
         $platformDir = Join-Path -Path $env:ProgramData -ChildPath "Microsoft\Windows Defender\Platform"
         if (Test-Path -LiteralPath $platformDir) {
@@ -4087,14 +4317,14 @@ function Resolve-DefenderMpCmdRunPath {
                 Where-Object { Test-Path -LiteralPath (Join-Path -Path $_.FullName -ChildPath "MpCmdRun.exe") } |
                 Sort-Object LastWriteTime -Descending)
             foreach ($plat in $validPlats) {
-                $mpCmdCandidates += (Join-Path -Path $plat.FullName -ChildPath "MpCmdRun.exe")
+                $mpCmdCandidates.Add((Join-Path -Path $plat.FullName -ChildPath "MpCmdRun.exe"))
             }
         }
     }
     if ($env:ProgramFiles) {
         $inboxMpCmd = Join-Path -Path $env:ProgramFiles -ChildPath "Windows Defender\MpCmdRun.exe"
         if (Test-Path -LiteralPath $inboxMpCmd) {
-            $mpCmdCandidates += $inboxMpCmd
+            $mpCmdCandidates.Add($inboxMpCmd)
         }
     }
     return ($mpCmdCandidates | Select-Object -First 1)
@@ -4143,60 +4373,34 @@ function Invoke-DefenderSignatureUpdateWithTimeout {
     $RunProcessWithDeadline = {
         param([string]$FilePath, [string]$Arguments, [string]$Label)
 
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $FilePath
-        $psi.Arguments = $Arguments
-        $psi.UseShellExecute = $false
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-        $psi.CreateNoWindow = $true
-
-        $proc = New-Object System.Diagnostics.Process
-        $proc.StartInfo = $psi
-        $proc.Start() | Out-Null
-
-        $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
-        $stderrTask = $proc.StandardError.ReadToEndAsync()
-        $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $nextHeartbeatSec = 15
-        $timedOut = $false
-
-        try {
-            while (-not $proc.WaitForExit(1000)) {
-                if ((Get-Date) -ge $deadline) {
-                    $timedOut = $true
-                    try { $proc.Kill() } catch {}
-                    break
-                }
-                if ($sw.Elapsed.TotalSeconds -ge $nextHeartbeatSec) {
-                    Write-Host (" -> Still updating Microsoft Defender definitions ({0}s elapsed)..." -f [int]$sw.Elapsed.TotalSeconds) -ForegroundColor Gray
-                    $nextHeartbeatSec += 15
-                }
+        $defParams = @{
+            FilePath                 = $FilePath
+            Arguments                = $Arguments
+            Deadline                 = $deadline
+            HeartbeatIntervalSeconds = 15
+            OnHeartbeat              = {
+                param($elapsed)
+                Write-Host (" -> Still updating Microsoft Defender definitions ({0}s elapsed)..." -f [int]$elapsed.TotalSeconds) -ForegroundColor Gray
             }
+        }
+        $run = Invoke-BoundedProcess @defParams
 
-            if ($timedOut) {
-                return [PSCustomObject]@{
-                    TimedOut = $true
-                    ExitCode = -1
-                    Method   = $Label
-                    StdOut   = ""
-                    StdErr   = ""
-                }
-            }
-
-            $outText = $stdoutTask.GetAwaiter().GetResult()
-            $errText = $stderrTask.GetAwaiter().GetResult()
+        if ($run.TimedOut) {
             return [PSCustomObject]@{
-                TimedOut = $false
-                ExitCode = [int]$proc.ExitCode
+                TimedOut = $true
+                ExitCode = -1
                 Method   = $Label
-                StdOut   = if ($outText) { $outText.Trim() } else { "" }
-                StdErr   = if ($errText) { $errText.Trim() } else { "" }
+                StdOut   = ""
+                StdErr   = ""
             }
-        } finally {
-            $sw.Stop()
-            try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
-            $proc.Dispose()
+        }
+
+        return [PSCustomObject]@{
+            TimedOut = $false
+            ExitCode = $run.ExitCode
+            Method   = $Label
+            StdOut   = if ($run.StdOut) { $run.StdOut.Trim() } else { "" }
+            StdErr   = if ($run.StdErr) { $run.StdErr.Trim() } else { "" }
         }
     }
 
@@ -4308,22 +4512,22 @@ function Invoke-DefenderQuickScanWithTimeout {
         while (-not $proc.WaitForExit(500)) {
             try {
                 while ([Console]::KeyAvailable) {
-                    $k = [Console]::ReadKey($true)
-                    if ($k.Key -eq [ConsoleKey]::S) {
+                    $keyInfo = [Console]::ReadKey($true)
+                    if ($keyInfo.Key -eq [ConsoleKey]::S) {
                         $userSkipped = $true
                         break
                     }
                 }
-            } catch {}
+            } catch {
+                # Non-interactive stdin does not support KeyAvailable polling.
+            }
 
             if ($userSkipped) {
-                try { $proc.Kill() } catch {}
                 break
             }
 
             if ($sw.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
                 $timedOut = $true
-                try { $proc.Kill() } catch {}
                 break
             }
 
@@ -4340,8 +4544,7 @@ function Invoke-DefenderQuickScanWithTimeout {
         }
     } finally {
         $sw.Stop()
-        try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
-        $proc.Dispose()
+        Close-ManagedProcess -Process $proc
     }
 
     if ($userSkipped) {
@@ -4362,7 +4565,7 @@ function Invoke-DefenderQuickScanWithTimeout {
     }
 
     # Inspect MSFT_MpThreatDetection for any threats detected during this scan window
-    $detectedSummaries = @()
+    $detectedSummaries = New-Object System.Collections.Generic.List[string]
     try {
         $rawThreats = @()
         try {
@@ -4376,36 +4579,40 @@ function Invoke-DefenderQuickScanWithTimeout {
         $threatNameMap = @{}
         if ($rawThreats.Count -gt 0) {
             try {
-                foreach ($mt in @(Get-CimInstance -Namespace "ROOT/Microsoft/Windows/Defender" -ClassName "MSFT_MpThreat" -ErrorAction SilentlyContinue)) {
-                    if ($null -ne $mt.ThreatID -and $mt.ThreatName) {
-                        $threatNameMap["$($mt.ThreatID)"] = [string]$mt.ThreatName
+                foreach ($threatMeta in @(Get-CimInstance -Namespace "ROOT/Microsoft/Windows/Defender" -ClassName "MSFT_MpThreat" -ErrorAction SilentlyContinue)) {
+                    if ($null -ne $threatMeta.ThreatID -and $threatMeta.ThreatName) {
+                        $threatNameMap["$($threatMeta.ThreatID)"] = [string]$threatMeta.ThreatName
                     }
                 }
-            } catch {}
+            } catch {
+                # Optional ThreatID-to-name lookup; numeric ThreatID fallback is used below.
+            }
         }
 
         $windowStart = $scanStart.AddSeconds(-5)
-        foreach ($td in $rawThreats) {
-            $detTime = ConvertFrom-SystemRestoreCreationTime -RawCreationTime $td.InitialDetectionTime
+        foreach ($threatDetect in $rawThreats) {
+            $detTime = ConvertFrom-SystemRestoreCreationTime -RawCreationTime $threatDetect.InitialDetectionTime
             if ($null -eq $detTime) {
-                $detTime = ConvertFrom-SystemRestoreCreationTime -RawCreationTime $td.LastThreatStatusChangeTime
+                $detTime = ConvertFrom-SystemRestoreCreationTime -RawCreationTime $threatDetect.LastThreatStatusChangeTime
             }
             if ($null -ne $detTime -and $detTime -ge $windowStart) {
-                $tidStr = "$($td.ThreatID)"
-                $tName  = if ($threatNameMap.ContainsKey($tidStr)) { $threatNameMap[$tidStr] } else { "ThreatID $tidStr" }
-                $resArr = @($td.Resources | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+                $tidStr = "$($threatDetect.ThreatID)"
+                $threatName  = if ($threatNameMap.ContainsKey($tidStr)) { $threatNameMap[$tidStr] } else { "ThreatID $tidStr" }
+                $resArr = @($threatDetect.Resources | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
                 $resInfo = if ($resArr.Count -gt 0) { " [$($resArr[0])]" } else { "" }
-                $detectedSummaries += "$tName$resInfo"
+                $detectedSummaries.Add("$threatName$resInfo")
             }
         }
-    } catch {}
+    } catch {
+        # Best-effort Defender threat query; scan exit code still drives warning status below.
+    }
 
     if ($detectedSummaries.Count -gt 0 -or $exitCode -eq 2) {
         $detText = if ($detectedSummaries.Count -gt 0) { ($detectedSummaries -join "; ") } else { "MpCmdRun exit code 2" }
         return [PSCustomObject]@{
             Status     = "Warning"
             Message    = "Microsoft Defender Quick Scan flagged threat detection(s): $detText. Review Windows Security -> Protection history."
-            Detections = $detectedSummaries
+            Detections = @($detectedSummaries.ToArray())
         }
     }
 
@@ -4516,7 +4723,9 @@ function Get-PhysicalDriveSmartReport {
         try {
             $rawDisks = @(Get-CimInstance -Namespace "ROOT/Microsoft/Windows/Storage" -ClassName "MSFT_PhysicalDisk" -ErrorAction Stop)
             $usedCimFallback = $true
-        } catch {}
+        } catch {
+            # Storage WMI/CIM namespace unavailable; caller reports 0 physical disks cleanly.
+        }
     }
 
     # Map DeviceId -> PredictFailure from root/wmi:MSStorageDriver_FailurePredictStatus via Win32_DiskDrive.PNPDeviceID
@@ -4526,33 +4735,35 @@ function Get-PhysicalDriveSmartReport {
         $wmiPredict = @(Get-CimInstance -Namespace "root/wmi" -ClassName "MSStorageDriver_FailurePredictStatus" -ErrorAction SilentlyContinue)
         if ($wmiPredict.Count -gt 0) {
             $diskDrives = @(Get-CimInstance -ClassName Win32_DiskDrive -ErrorAction SilentlyContinue)
-            foreach ($fp in $wmiPredict) {
-                $inst = if ($fp.InstanceName) { [string]$fp.InstanceName } else { "" }
+            foreach ($predictEntry in $wmiPredict) {
+                $inst = if ($predictEntry.InstanceName) { [string]$predictEntry.InstanceName } else { "" }
                 $matched = $false
-                foreach ($dd in $diskDrives) {
-                    if ($dd.PNPDeviceID -and $inst.StartsWith([string]$dd.PNPDeviceID, [System.StringComparison]::OrdinalIgnoreCase)) {
-                        $predictMap["$($dd.Index)"] = [bool]$fp.PredictFailure
+                foreach ($diskDrive in $diskDrives) {
+                    if ($diskDrive.PNPDeviceID -and $inst.StartsWith([string]$diskDrive.PNPDeviceID, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $predictMap["$($diskDrive.Index)"] = [bool]$predictEntry.PredictFailure
                         $matched = $true
                         break
                     }
                 }
-                if ((-not $matched) -and ($fp.PredictFailure -eq $true)) {
+                if ((-not $matched) -and ($predictEntry.PredictFailure -eq $true)) {
                     $unmappedPredictFailure = $true
                 }
             }
         }
-    } catch {}
+    } catch {
+        # SMART WMI PredictFailure class is unsupported on some virtual/NVMe controllers.
+    }
 
-    $physicalEvaluations = @()
-    $virtualEvaluations  = @()
-    $skippedExternal     = @()
+    $physicalEvaluations = New-Object System.Collections.Generic.List[object]
+    $virtualEvaluations  = New-Object System.Collections.Generic.List[object]
+    $skippedExternal     = New-Object System.Collections.Generic.List[string]
 
-    foreach ($pd in $rawDisks) {
-        $devId = if ($null -ne $pd.DeviceId) { "$($pd.DeviceId)" } else { "" }
-        $name  = if ($pd.FriendlyName) { ([string]$pd.FriendlyName).Trim() } else { "Disk $devId" }
+    foreach ($physDisk in $rawDisks) {
+        $devId = if ($null -ne $physDisk.DeviceId) { "$($physDisk.DeviceId)" } else { "" }
+        $name  = if ($physDisk.FriendlyName) { ([string]$physDisk.FriendlyName).Trim() } else { "Disk $devId" }
 
-        $busStr = if ($null -ne $pd.BusType) {
-            switch ("$($pd.BusType)".Trim()) {
+        $busStr = if ($null -ne $physDisk.BusType) {
+            switch ("$($physDisk.BusType)".Trim()) {
                 "4"  { "1394" }
                 "7"  { "USB" }
                 "8"  { "RAID" }
@@ -4565,27 +4776,27 @@ function Get-PhysicalDriveSmartReport {
                 "16" { "Storage Spaces" }
                 "17" { "NVMe" }
                 "18" { "SCM" }
-                default { "$($pd.BusType)".Trim() }
+                default { "$($physDisk.BusType)".Trim() }
             }
         } else { "Unknown" }
 
         if ($externalBuses -contains $busStr) {
-            $skippedExternal += "$name ($busStr)"
+            $skippedExternal.Add("$name ($busStr)")
             continue
         }
 
-        $mediaStr = if ($null -ne $pd.MediaType) {
-            switch ("$($pd.MediaType)".Trim()) {
+        $mediaStr = if ($null -ne $physDisk.MediaType) {
+            switch ("$($physDisk.MediaType)".Trim()) {
                 "0" { "Unspecified" }
                 "3" { "HDD" }
                 "4" { "SSD" }
                 "5" { "SCM" }
-                default { "$($pd.MediaType)".Trim() }
+                default { "$($physDisk.MediaType)".Trim() }
             }
         } else { "Unspecified" }
 
-        $healthStr = if ($null -ne $pd.HealthStatus) { "$($pd.HealthStatus)" } else { "Unknown" }
-        $opStr     = if ($null -ne $pd.OperationalStatus) { (@($pd.OperationalStatus) -join ", ") } else { "Unknown" }
+        $healthStr = if ($null -ne $physDisk.HealthStatus) { "$($physDisk.HealthStatus)" } else { "Unknown" }
+        $opStr     = if ($null -ne $physDisk.OperationalStatus) { (@($physDisk.OperationalStatus) -join ", ") } else { "Unknown" }
         $isVirt    = ($busStr -in @("File Backed Virtual", "Virtual", "Storage Spaces")) -or ($name -match '(?i)Virtual Disk')
 
         $wearVal  = $null
@@ -4596,24 +4807,24 @@ function Get-PhysicalDriveSmartReport {
         if (-not $isVirt) {
             $rel = $null
             if ((-not $usedCimFallback) -and (Get-Command Get-StorageReliabilityCounter -ErrorAction SilentlyContinue)) {
-                try { $rel = $pd | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue | Select-Object -First 1 } catch {}
+                $rel = $physDisk | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue | Select-Object -First 1
             }
             if (-not $rel -and $devId -match '^\d+$') {
-                try {
-                    $allRel = @(Get-CimInstance -Namespace "ROOT/Microsoft/Windows/Storage" -ClassName "MSFT_StorageReliabilityCounter" -ErrorAction SilentlyContinue)
-                    foreach ($rc in $allRel) {
-                        if ($rc.DeviceId -and "$($rc.DeviceId)" -match "(^|\D)$devId$") {
-                            $rel = $rc
-                            break
-                        }
+                $allRel = @(Get-CimInstance -Namespace "ROOT/Microsoft/Windows/Storage" -ClassName "MSFT_StorageReliabilityCounter" -ErrorAction SilentlyContinue)
+                foreach ($relCounter in $allRel) {
+                    if ($relCounter.DeviceId -and "$($relCounter.DeviceId)" -match "(^|\D)$devId$") {
+                        $rel = $relCounter
+                        break
                     }
-                } catch {}
+                }
             }
             if ($rel) {
-                if ($null -ne $rel.Wear)                   { try { $wearVal  = [int]$rel.Wear } catch {} }
-                if ($null -ne $rel.Temperature)            { try { $tempVal  = [int]$rel.Temperature } catch {} }
-                if ($null -ne $rel.ReadErrorsUncorrected)  { try { $readUnc  = [int64]$rel.ReadErrorsUncorrected } catch {} }
-                if ($null -ne $rel.WriteErrorsUncorrected) { try { $writeUnc = [int64]$rel.WriteErrorsUncorrected } catch {} }
+                $parsedInt = 0
+                $parsedLong = [int64]0
+                if ($null -ne $rel.Wear -and [int]::TryParse([string]$rel.Wear, [ref]$parsedInt)) { $wearVal = $parsedInt }
+                if ($null -ne $rel.Temperature -and [int]::TryParse([string]$rel.Temperature, [ref]$parsedInt)) { $tempVal = $parsedInt }
+                if ($null -ne $rel.ReadErrorsUncorrected -and [int64]::TryParse([string]$rel.ReadErrorsUncorrected, [ref]$parsedLong)) { $readUnc = $parsedLong }
+                if ($null -ne $rel.WriteErrorsUncorrected -and [int64]::TryParse([string]$rel.WriteErrorsUncorrected, [ref]$parsedLong)) { $writeUnc = $parsedLong }
             }
         }
 
@@ -4622,30 +4833,32 @@ function Get-PhysicalDriveSmartReport {
             $predVal = [bool]$predictMap[$devId]
         }
 
-        $eval = Evaluate-PhysicalDriveHealth `
-            -FriendlyName $name `
-            -BusType $busStr `
-            -MediaType $mediaStr `
-            -HealthStatus $healthStr `
-            -OperationalStatus $opStr `
-            -PredictFailure $predVal `
-            -Wear $wearVal `
-            -Temperature $tempVal `
-            -ReadErrorsUncorrected $readUnc `
-            -WriteErrorsUncorrected $writeUnc `
-            -IsVirtual $isVirt
+        $evalParams = @{
+            FriendlyName           = $name
+            BusType                = $busStr
+            MediaType              = $mediaStr
+            HealthStatus           = $healthStr
+            OperationalStatus      = $opStr
+            PredictFailure         = $predVal
+            Wear                   = $wearVal
+            Temperature            = $tempVal
+            ReadErrorsUncorrected  = $readUnc
+            WriteErrorsUncorrected = $writeUnc
+            IsVirtual              = $isVirt
+        }
+        $eval = Evaluate-PhysicalDriveHealth @evalParams
 
         if ($isVirt) {
-            $virtualEvaluations += $eval
+            $virtualEvaluations.Add($eval)
         } else {
-            $physicalEvaluations += $eval
+            $physicalEvaluations.Add($eval)
         }
     }
 
     return [PSCustomObject]@{
-        PhysicalDrives         = @($physicalEvaluations)
-        VirtualDrives          = @($virtualEvaluations)
-        SkippedExternal        = @($skippedExternal)
+        PhysicalDrives         = @($physicalEvaluations.ToArray())
+        VirtualDrives          = @($virtualEvaluations.ToArray())
+        SkippedExternal        = @($skippedExternal.ToArray())
         UnmappedPredictFailure = $unmappedPredictFailure
     }
 }
@@ -4797,45 +5010,22 @@ function Invoke-WinmgmtCommandWithTimeout {
     $winmgmtExe = Join-Path -Path $env:SystemRoot -ChildPath "System32\wbem\winmgmt.exe"
     if (-not (Test-Path -LiteralPath $winmgmtExe)) { $winmgmtExe = "winmgmt.exe" }
 
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $winmgmtExe
-    $psi.Arguments = $Arguments
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.CreateNoWindow = $true
-
-    $proc = New-Object System.Diagnostics.Process
-    $proc.StartInfo = $psi
-    $proc.Start() | Out-Null
-
-    $outTask  = $proc.StandardOutput.ReadToEndAsync()
-    $errTask  = $proc.StandardError.ReadToEndAsync()
-    $sw       = [System.Diagnostics.Stopwatch]::StartNew()
-    $nextBeat = 15
-    $timedOut = $false
-
-    try {
-        while (-not $proc.WaitForExit(1000)) {
-            if ($sw.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
-                $timedOut = $true
-                try { $proc.Kill() } catch {}
-                break
-            }
-            if ($sw.Elapsed.TotalSeconds -ge $nextBeat) {
-                Write-Host (" -> Still running {0} ({1}s elapsed)..." -f $HeartbeatLabel, [int]$sw.Elapsed.TotalSeconds) -ForegroundColor Gray
-                $nextBeat += 15
-            }
+    $wmiParams = @{
+        FilePath                 = $winmgmtExe
+        Arguments                = $Arguments
+        TimeoutSeconds           = $TimeoutSeconds
+        HeartbeatIntervalSeconds = 15
+        OnHeartbeat              = {
+            param($elapsed)
+            Write-Host (" -> Still running {0} ({1}s elapsed)..." -f $HeartbeatLabel, [int]$elapsed.TotalSeconds) -ForegroundColor Gray
         }
-        if ($timedOut) {
-            return [PSCustomObject]@{ TimedOut = $true; ExitCode = -1; Output = "" }
-        }
-        $combined = (($outTask.GetAwaiter().GetResult() + "`n" + $errTask.GetAwaiter().GetResult()) -replace "(\r?\n)+", " ").Trim()
-        return [PSCustomObject]@{ TimedOut = $false; ExitCode = [int]$proc.ExitCode; Output = $combined }
-    } finally {
-        $sw.Stop()
-        $proc.Dispose()
     }
+    $run = Invoke-BoundedProcess @wmiParams
+    if ($run.TimedOut) {
+        return [PSCustomObject]@{ TimedOut = $true; ExitCode = -1; Output = "" }
+    }
+    $combined = (($run.StdOut + "`n" + $run.StdErr) -replace "(\r?\n)+", " ").Trim()
+    return [PSCustomObject]@{ TimedOut = $false; ExitCode = $run.ExitCode; Output = $combined }
 }
 
 function Test-WmiRepositoryAndCoreServices {
@@ -4846,19 +5036,18 @@ function Test-WmiRepositoryAndCoreServices {
         [PSCustomObject]@{ Namespace = "root/SecurityCenter2";           ClassName = "__NAMESPACE";           Mandatory = $false }
     )
 
-    $probeErrors = @()
-    foreach ($pt in $probeTargets) {
+    $probeErrors = @(foreach ($probeTarget in $probeTargets) {
         try {
-            $null = @(Get-CimInstance -Namespace $pt.Namespace -ClassName $pt.ClassName -ErrorAction Stop | Select-Object -First 1)
+            $null = @(Get-CimInstance -Namespace $probeTarget.Namespace -ClassName $probeTarget.ClassName -ErrorAction Stop | Select-Object -First 1)
         } catch {
             $msg = $_.Exception.Message
-            $hr  = if ($_.Exception.HResult) { "0x$(([int]$_.Exception.HResult).ToString('X8'))" } else { "" }
-            $isCorruptHr = ($hr -in @("0x80041002", "0x8004100E", "0x80041010", "0x8007054E")) -or ($msg -match '0x80041002|0x8004100E|0x80041010|0x8007054E')
-            if ($pt.Mandatory -or $isCorruptHr) {
-                $probeErrors += "$($pt.Namespace):$($pt.ClassName) failed ($hr $msg)".Trim()
+            $hrHex = if ($_.Exception.HResult) { "0x$(([int]$_.Exception.HResult).ToString('X8'))" } else { "" }
+            $isCorruptHr = ($hrHex -in @("0x80041002", "0x8004100E", "0x80041010", "0x8007054E")) -or ($msg -match '0x80041002|0x8004100E|0x80041010|0x8007054E')
+            if ($probeTarget.Mandatory -or $isCorruptHr) {
+                "$($probeTarget.Namespace):$($probeTarget.ClassName) failed ($hrHex $msg)".Trim()
             }
         }
-    }
+    })
 
     $verifyRaw  = Invoke-WinmgmtCommandWithTimeout -Arguments "/verifyrepository" -TimeoutSeconds 30 -HeartbeatLabel "winmgmt /verifyrepository"
     $wmiVerdict = Evaluate-WinmgmtVerifyResult -TimedOut $verifyRaw.TimedOut -ExitCode $verifyRaw.ExitCode -OutputText $verifyRaw.Output -NamespaceProbeErrors $probeErrors
@@ -4867,10 +5056,10 @@ function Test-WmiRepositoryAndCoreServices {
     $thirdPartyFirewall = ""
     try {
         $fwProducts = @(Get-CimInstance -Namespace "root/SecurityCenter2" -ClassName "FirewallProduct" -ErrorAction SilentlyContinue)
-        foreach ($fw in $fwProducts) {
-            $fwName = if ($fw.displayName) { ([string]$fw.displayName).Trim() } else { "" }
+        foreach ($fwProd in $fwProducts) {
+            $fwName = if ($fwProd.displayName) { ([string]$fwProd.displayName).Trim() } else { "" }
             if ($fwName -and ($fwName -notmatch '(?i)Windows')) {
-                $stateInt = if ($null -ne $fw.productState) { [int]$fw.productState } else { 0 }
+                $stateInt = if ($null -ne $fwProd.productState) { [int]$fwProd.productState } else { 0 }
                 $isActive = (((($stateInt -shr 12) -band 0xF) -eq 1) -or ($stateInt -gt 0))
                 if ($isActive) {
                     $thirdPartyFirewall = $fwName
@@ -4878,7 +5067,9 @@ function Test-WmiRepositoryAndCoreServices {
                 }
             }
         }
-    } catch {}
+    } catch {
+        # SecurityCenter2 namespace may be absent on Server/LTSC editions; treat as no 3rd-party firewall.
+    }
 
     $coreServiceDefs = @(
         [PSCustomObject]@{ Name = "RpcSs";      Label = "Remote Procedure Call (RpcSs)";        AllowSelfHeal = $false }
@@ -4891,15 +5082,15 @@ function Test-WmiRepositoryAndCoreServices {
         [PSCustomObject]@{ Name = "mpssvc";     Label = "Windows Defender Firewall (mpssvc)";   AllowSelfHeal = $true  }
     )
 
-    $serviceIssues = @()
-    $serviceNotes  = @()
-    $healedServices = @()
-    $healthyCount  = 0
+    $serviceIssues  = New-Object System.Collections.Generic.List[string]
+    $serviceNotes   = New-Object System.Collections.Generic.List[string]
+    $healedServices = New-Object System.Collections.Generic.List[string]
+    $healthyCount   = 0
 
-    foreach ($sd in $coreServiceDefs) {
-        $svc = Get-Service -Name $sd.Name -ErrorAction SilentlyContinue
+    foreach ($svcDef in $coreServiceDefs) {
+        $svc = Get-Service -Name $svcDef.Name -ErrorAction SilentlyContinue
         if (-not $svc) {
-            $serviceIssues += "$($sd.Label) service is missing"
+            $serviceIssues.Add("$($svcDef.Label) service is missing")
             continue
         }
 
@@ -4908,44 +5099,44 @@ function Test-WmiRepositoryAndCoreServices {
             continue
         }
 
-        if ($sd.Name -eq "mpssvc" -and (-not [string]::IsNullOrWhiteSpace($thirdPartyFirewall))) {
-            $serviceNotes += "Windows Firewall (mpssvc) is $($svc.Status) (StartType=$($svc.StartType)) because third-party firewall '$thirdPartyFirewall' is active"
+        if ($svcDef.Name -eq "mpssvc" -and (-not [string]::IsNullOrWhiteSpace($thirdPartyFirewall))) {
+            $serviceNotes.Add("Windows Firewall (mpssvc) is $($svc.Status) (StartType=$($svc.StartType)) because third-party firewall '$thirdPartyFirewall' is active")
             $healthyCount++
             continue
         }
 
         if ($svc.StartType -eq "Disabled") {
-            $serviceIssues += "$($sd.Label) is Disabled"
+            $serviceIssues.Add("$($svcDef.Label) is Disabled")
             continue
         }
 
-        if ($sd.AllowSelfHeal) {
+        if ($svcDef.AllowSelfHeal) {
             try {
-                Start-Service -Name $sd.Name -ErrorAction Stop
+                Start-Service -Name $svcDef.Name -ErrorAction Stop
                 $svc.Refresh()
                 $svc.WaitForStatus("Running", [TimeSpan]::FromSeconds(10))
-                $healedServices += $sd.Name
+                $healedServices.Add($svcDef.Name)
                 $healthyCount++
                 continue
             } catch {
-                $serviceIssues += "$($sd.Label) is $($svc.Status) and could not be started ($($_.Exception.Message))"
+                $serviceIssues.Add("$($svcDef.Label) is $($svc.Status) and could not be started ($($_.Exception.Message))")
                 continue
             }
         }
 
-        $serviceIssues += "$($sd.Label) is $($svc.Status) (StartType=$($svc.StartType))"
+        $serviceIssues.Add("$($svcDef.Label) is $($svc.Status) (StartType=$($svc.StartType))")
     }
 
     return [PSCustomObject]@{
-        WmiConsistent  = $wmiVerdict.IsConsistent
+        WmiConsistent   = $wmiVerdict.IsConsistent
         WmiNeedsSalvage = $wmiVerdict.NeedsSalvage
-        WmiHasWarning  = $wmiVerdict.HasWarning
-        WmiReason      = $wmiVerdict.Reason
+        WmiHasWarning   = $wmiVerdict.HasWarning
+        WmiReason       = $wmiVerdict.Reason
         HealthyServices = $healthyCount
-        TotalServices  = $coreServiceDefs.Count
-        HealedServices = $healedServices
-        ServiceIssues  = $serviceIssues
-        ServiceNotes   = $serviceNotes
+        TotalServices   = $coreServiceDefs.Count
+        HealedServices  = @($healedServices.ToArray())
+        ServiceIssues   = @($serviceIssues.ToArray())
+        ServiceNotes    = @($serviceNotes.ToArray())
     }
 }
 
@@ -4961,7 +5152,7 @@ function Write-SystemLogHeader {
     $sysFreeBytes = Get-SystemDriveFreeBytes
     $sysFreeText = if ($null -ne $sysFreeBytes) { Format-ByteSize -Bytes $sysFreeBytes } else { "Unavailable" }
 
-    Write-Log ("System: {0} | OS: Windows 11 {1} (Build {2}) | Arch: {3} | PS: {4} | User: {5} | SysDriveFree: {6}" -f `
+    Write-Log ("System: {0} | OS: Windows 11 {1} (Build {2}) | Arch: {3} | PS: {4} | User: {5} | SysDriveFree: {6}" -f
         $env:COMPUTERNAME, $displayVer, $buildStr, $env:PROCESSOR_ARCHITECTURE, $psVer, $user, $sysFreeText) "INFO"
 }
 
@@ -5048,39 +5239,39 @@ function Get-SfcCbsOutcome {
     )
 
     $cbsPath = Join-Path -Path $env:SystemRoot -ChildPath "Logs\CBS\CBS.log"
-    $srLines = @()
+    $srLines = New-Object System.Collections.Generic.List[string]
     $cutoff = $StartTime.AddSeconds(-2)
 
     if (Test-Path -LiteralPath $cbsPath) {
         try {
             # Open with FileShare.ReadWrite so TrustedInstaller locks never block reading
-            $fs = New-Object System.IO.FileStream($cbsPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+            $fileStream = New-Object System.IO.FileStream($cbsPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
             try {
                 # Only scan the tail of CBS.log (last 4 MB max) for speed
                 $maxTail = [long](4 * 1024 * 1024)
-                if ($fs.Length -gt $maxTail) {
-                    $fs.Seek(-$maxTail, [System.IO.SeekOrigin]::End) | Out-Null
+                if ($fileStream.Length -gt $maxTail) {
+                    $fileStream.Seek(-$maxTail, [System.IO.SeekOrigin]::End) | Out-Null
                 }
-                $sr = New-Object System.IO.StreamReader($fs)
-                while ($null -ne ($ln = $sr.ReadLine())) {
-                    if ($ln -match '\[SR\]' -and $ln -match '^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})') {
-                        try {
-                            $ts = [datetime]::ParseExact($Matches[1], "yyyy-MM-dd HH:mm:ss", [System.Globalization.CultureInfo]::InvariantCulture)
-                            if ($ts -ge $cutoff) {
-                                $srLines += $ln
+                $reader = New-Object System.IO.StreamReader($fileStream)
+                while ($null -ne ($cbsLine = $reader.ReadLine())) {
+                    if ($cbsLine -match '\[SR\]' -and $cbsLine -match '^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})') {
+                        $parsedTime = [datetime]::MinValue
+                        if ([datetime]::TryParseExact($Matches[1], "yyyy-MM-dd HH:mm:ss", [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$parsedTime)) {
+                            if ($parsedTime -ge $cutoff) {
+                                $srLines.Add($cbsLine)
                             }
-                        } catch {}
+                        }
                     }
                 }
             } finally {
-                $fs.Dispose()
+                $fileStream.Dispose()
             }
         } catch {
             Write-Log "Warning: Could not read CBS.log for SFC analysis: $($_.Exception.Message)" "WARNING"
         }
     }
 
-    return Parse-SfcCbsLines -SrLines $srLines -ExitCode $ExitCode
+    return Parse-SfcCbsLines -SrLines @($srLines.ToArray()) -ExitCode $ExitCode
 }
 
 function Read-CbsSfcProgressChunk {
@@ -5135,7 +5326,9 @@ function Read-CbsSfcProgressChunk {
         } finally {
             $fs.Dispose()
         }
-    } catch {}
+    } catch {
+        # CBS.log may be rotated or momentarily locked by TrustedInstaller; next 3s poll retries cleanly.
+    }
 
     return [PSCustomObject]@{
         VerifiedAdded  = $addedComponents
@@ -5196,7 +5389,7 @@ function Invoke-SfcWithCbsAnalysis {
 
     $srvReboot = Test-IsServicingRebootPending
     if ($srvReboot.Pending) {
-        $Global:RebootReasons += "Pending Windows servicing reboot must complete before SFC /scannow can run"
+        $Global:RebootReasons.Add("Pending Windows servicing reboot must complete before SFC /scannow can run")
         $deferMsg = "Deferred $Label because a Windows servicing reboot is pending ($($srvReboot.Summary)). Reboot first, then re-run."
         Write-Log "SFC: $deferMsg" "WARNING"
         Write-Host " -> Deferred: A Windows servicing reboot is pending. Reboot first, then re-run SFC." -ForegroundColor Yellow
@@ -5255,13 +5448,15 @@ function Invoke-SfcWithCbsAnalysis {
             if (-not $repairPhaseStarted) {
                 try {
                     while ([Console]::KeyAvailable) {
-                        $k = [Console]::ReadKey($true)
-                        if ($k.Key -eq [ConsoleKey]::S) {
+                        $keyInfo = [Console]::ReadKey($true)
+                        if ($keyInfo.Key -eq [ConsoleKey]::S) {
                             $userSkippedSfc = $true
                             break
                         }
                     }
-                } catch {}
+                } catch {
+                    # Non-interactive stdin does not support KeyAvailable polling.
+                }
             }
 
             if ($userSkippedSfc) {
@@ -5270,7 +5465,9 @@ function Invoke-SfcWithCbsAnalysis {
                         $sfcProc.Kill()
                         $null = $sfcProc.WaitForExit(5000)
                     }
-                } catch {}
+                } catch {
+                    # sfc.exe may have exited right as [S] was pressed.
+                }
                 break
             }
         }
@@ -5281,13 +5478,15 @@ function Invoke-SfcWithCbsAnalysis {
                 $sfcProc.Kill()
                 $null = $sfcProc.WaitForExit(5000)
             }
-        } catch {}
+        } catch {
+            # Best-effort termination if interrupted before normal completion.
+        }
     }
 
     try {
         if ($userSkippedSfc) {
             $elapsedSec = [int]$sw.Elapsed.TotalSeconds
-            $Global:RebootReasons += "SFC /scannow was skipped due to slow progress (reboot recommended before re-running SFC)"
+            $Global:RebootReasons.Add("SFC /scannow was skipped due to slow progress (reboot recommended before re-running SFC)")
             $skipMsg = "Skipped $Label at user request ([S]) after ${elapsedSec}s (~$verifiedComponents components verified). Reboot first, then re-run SFC."
             Write-Log "SFC: $skipMsg" "WARNING"
             Write-Host "`n -> Skipped $Label ([S] pressed after ${elapsedSec}s)." -ForegroundColor Yellow
@@ -5298,7 +5497,7 @@ function Invoke-SfcWithCbsAnalysis {
 
         $sfcExit = [int]$sfcProc.ExitCode
     } finally {
-        try { if ($sfcProc) { $sfcProc.Dispose() } } catch {}
+        Close-ManagedProcess -Process $sfcProc
     }
     Write-Log "$Label exited with code $sfcExit. Analyzing CBS.log [SR] entries..." "INFO"
 
@@ -5306,7 +5505,7 @@ function Invoke-SfcWithCbsAnalysis {
 
     # Secondary check in case CBS RebootPending became active mid-scan
     if ((Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending") -and $outcome.Outcome -in @("Failed", "Unknown")) {
-        $Global:RebootReasons += "Pending Windows servicing reboot must complete before SFC /scannow can run"
+        $Global:RebootReasons.Add("Pending Windows servicing reboot must complete before SFC /scannow can run")
         $deferMsg = "SFC could not complete because a Windows servicing reboot is pending. Restart Windows and run SFC again."
         Write-Log "SFC: $deferMsg" "WARNING"
         Write-Host " -> Deferred: $deferMsg" -ForegroundColor Yellow
@@ -5320,7 +5519,7 @@ function Invoke-SfcWithCbsAnalysis {
             Write-Host " -> SFC: $($outcome.Summary)" -ForegroundColor Green
         }
         "Repaired" {
-            $Global:RebootReasons += "System File Checker repaired corrupt system files"
+            $Global:RebootReasons.Add("System File Checker repaired corrupt system files")
             Write-Log "SFC: $($outcome.Summary)" "SUCCESS"
             Write-Host " -> SFC: $($outcome.Summary)" -ForegroundColor Green
         }
@@ -5346,7 +5545,9 @@ function Invoke-SfcWithCbsAnalysis {
 function Enable-Tls12 {
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    } catch {}
+    } catch {
+        # PowerShell 7 / modern .NET manages TLS automatically when SecurityProtocol is immutable.
+    }
 }
 
 function Get-WindowsInstallArch {
@@ -5355,18 +5556,18 @@ function Get-WindowsInstallArch {
         if ($osArch -eq "arm64") { return "arm64" }
         if ($osArch -eq "x64")   { return "x64" }
         if ($osArch -eq "x86")   { return "x86" }
-    } catch {}
+    } catch {
+        # RuntimeInformation may be unavailable on older .NET Framework builds; fall back to CIM/env.
+    }
 
-    try {
-        $cpu = Get-CimInstance -ClassName Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($cpu) {
-            switch ([int]$cpu.Architecture) {
-                12 { return "arm64" }
-                9  { return "x64" }
-                0  { return "x86" }
-            }
+    $cpu = Get-CimInstance -ClassName Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cpu) {
+        switch ([int]$cpu.Architecture) {
+            12 { return "arm64" }
+            9  { return "x64" }
+            0  { return "x86" }
         }
-    } catch {}
+    }
 
     $envArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
     switch -Regex ($envArch) {
@@ -5387,18 +5588,16 @@ function Resolve-PwshExecutable {
         (Join-Path -Path $env:ProgramFiles -ChildPath "PowerShell\7-preview\pwsh.exe"),
         (Join-Path -Path $env:LOCALAPPDATA -ChildPath "Microsoft\WindowsApps\pwsh.exe")
     )
-    foreach ($p in $candidates) {
-        if ($p -and (Test-Path -LiteralPath $p)) {
-            return $p
+    foreach ($candidatePath in $candidates) {
+        if ($candidatePath -and (Test-Path -LiteralPath $candidatePath)) {
+            return $candidatePath
         }
     }
 
-    try {
-        $appPath = (Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\pwsh.exe" -ErrorAction SilentlyContinue).'(default)'
-        if ($appPath -and (Test-Path -LiteralPath $appPath)) {
-            return $appPath
-        }
-    } catch {}
+    $appPath = (Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\pwsh.exe" -ErrorAction SilentlyContinue).'(default)'
+    if ($appPath -and (Test-Path -LiteralPath $appPath)) {
+        return $appPath
+    }
 
     return $null
 }
@@ -5423,7 +5622,9 @@ function Resolve-WingetExecutable {
                 return $pkgExe
             }
         }
-    } catch {}
+    } catch {
+        # AppX lookup can fail under restricted tokens; return $null cleanly.
+    }
 
     return $null
 }
@@ -5549,7 +5750,11 @@ function Install-WingetBootstrap {
                 # If a newer dependency version is already installed, install dependencies individually then the bundle
                 Write-Log "Add-AppxPackage with -DependencyPath returned: $($_.Exception.Message). Retrying dependencies individually..." "WARNING"
                 foreach ($dep in $depFiles) {
-                    try { Add-AppxPackage -Path $dep -ErrorAction SilentlyContinue } catch {}
+                    try {
+                        Add-AppxPackage -Path $dep -ErrorAction SilentlyContinue
+                    } catch {
+                        # Newer dependency package may already be installed; continue to main bundle.
+                    }
                 }
                 Add-AppxPackage -Path $bundlePath -ErrorAction Stop
             }
@@ -5621,15 +5826,13 @@ function Install-PowerShell7Bootstrap {
                 while (-not $wgProc.WaitForExit(1000)) {
                     if ($wgSw.Elapsed.TotalMinutes -ge 5) {
                         $wgTimedOut = $true
-                        try { $wgProc.Kill() } catch {}
                         break
                     }
                 }
                 $wgCode = if ($wgTimedOut) { -1 } else { [int]$wgProc.ExitCode }
             } finally {
                 $wgSw.Stop()
-                try { if (-not $wgProc.HasExited) { $wgProc.Kill() } } catch {}
-                try { $wgProc.Dispose() } catch {}
+                Close-ManagedProcess -Process $wgProc
             }
             if ($wgTimedOut) {
                 throw "Winget PowerShell 7 install timed out after 5 minutes."
@@ -5711,7 +5914,9 @@ function Install-PowerShell7Bootstrap {
                     $msiName     = "PowerShell-$verNum-win-$arch.msi"
                     $msiUrl      = "https://github.com/PowerShell/PowerShell/releases/download/$selectedTag/$msiName"
                 }
-            } catch {}
+            } catch {
+                # Direct redirect fallback failed; caller reports missing MSI below.
+            }
         }
 
         if (-not $msiUrl) {
@@ -5738,7 +5943,7 @@ function Install-PowerShell7Bootstrap {
             throw "msiexec failed with exit code $msiCode."
         }
         if ($msiCode -eq 3010) {
-            $Global:RebootReasons += "PowerShell 7 MSI installation requested a reboot"
+            $Global:RebootReasons.Add("PowerShell 7 MSI installation requested a reboot")
         }
 
         $pwshExe = Resolve-PwshExecutable
@@ -5879,7 +6084,11 @@ function Invoke-PrerequisiteBootstrap {
             if ($recovery -eq "Retry") { continue }
             if ($recovery -eq "Store") {
                 Write-Host " -> Opening Microsoft Store (App Installer)..." -ForegroundColor Cyan
-                try { Start-Process "ms-windows-store://pdp/?productid=9NBLGGH4NNS1" } catch {}
+                try {
+                    Start-Process "ms-windows-store://pdp/?productid=9NBLGGH4NNS1"
+                } catch {
+                    Write-Host " -> Could not launch Microsoft Store URI automatically; open Microsoft Store and search 'App Installer'." -ForegroundColor Yellow
+                }
                 Clear-ConsoleInputBuffer
                 Read-Host "Install 'App Installer' in the Microsoft Store, then press Enter to re-check"
                 $wingetPath = Resolve-WingetExecutable
@@ -5963,15 +6172,14 @@ if (-NOT ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
         Write-Warning "Administrator privileges required. Relaunching elevated in PowerShell 7 ($elevShell)..."
     }
 
-    $argParts = @(
-        "-NoProfile",
-        "-ExecutionPolicy Bypass",
-        "-File `"$launchScriptPath`""
-    )
-    if ($SkipBootstrap)   { $argParts += "-SkipBootstrap" }
-    if ($SkipPwshHandoff) { $argParts += "-SkipPwshHandoff" }
-    if (-not [string]::IsNullOrWhiteSpace($LogFilePath)) { $argParts += "-LogFilePath `"$LogFilePath`"" }
-    if ($SimulateMissingPrereqs -ne "None") { $argParts += "-SimulateMissingPrereqs $SimulateMissingPrereqs" }
+    $argParts = New-Object System.Collections.Generic.List[string]
+    $argParts.Add("-NoProfile")
+    $argParts.Add("-ExecutionPolicy Bypass")
+    $argParts.Add("-File `"$launchScriptPath`"")
+    if ($SkipBootstrap)   { $argParts.Add("-SkipBootstrap") }
+    if ($SkipPwshHandoff) { $argParts.Add("-SkipPwshHandoff") }
+    if (-not [string]::IsNullOrWhiteSpace($LogFilePath)) { $argParts.Add("-LogFilePath `"$LogFilePath`"") }
+    if ($SimulateMissingPrereqs -ne "None") { $argParts.Add("-SimulateMissingPrereqs $SimulateMissingPrereqs") }
 
     try {
         Start-Process -FilePath $elevShell -ArgumentList ($argParts -join " ") -Verb RunAs -ErrorAction Stop
@@ -5995,9 +6203,13 @@ if ((-not $SkipBootstrap) -and (-not $SkipPwshHandoff) -and ($PSVersionTable.PSE
     $existingPwsh = Resolve-PwshExecutable
     if ($existingPwsh) {
         Write-Host "PowerShell 7 detected ($existingPwsh). Switching to PowerShell 7 in this window..." -ForegroundColor Cyan
-        $handoffArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath, "-SkipPwshHandoff", "-LogFilePath", $LogFile)
+        $handoffArgs = New-Object System.Collections.Generic.List[string]
+        foreach ($argItem in @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath, "-SkipPwshHandoff", "-LogFilePath", $LogFile)) {
+            $handoffArgs.Add($argItem)
+        }
         if ($SimulateMissingPrereqs -ne "None") {
-            $handoffArgs += @("-SimulateMissingPrereqs", $SimulateMissingPrereqs)
+            $handoffArgs.Add("-SimulateMissingPrereqs")
+            $handoffArgs.Add($SimulateMissingPrereqs)
         }
         & $existingPwsh @handoffArgs
         exit $LASTEXITCODE
@@ -6064,7 +6276,9 @@ if (-not $InstanceLock.Acquired) {
             Clear-ConsoleInputBuffer
             Read-Host -Prompt "Press Enter to close"
         }
-    } catch {}
+    } catch {
+        # Non-interactive host does not support Read-Host; exit immediately.
+    }
     exit 1
 }
 if ($InstanceLock.WasAbandoned) {
@@ -6098,45 +6312,45 @@ if ($null -eq $Plan) {
     exit 0
 }
 
-$SelectedList = @()
-if ($Plan.SystemRestorePoint) { $SelectedList += "SystemRestorePoint" }
-if ($Plan.TimeSyncUptime)     { $SelectedList += "TimeSyncUptime" }
+$SelectedList = New-Object System.Collections.Generic.List[string]
+if ($Plan.SystemRestorePoint) { $SelectedList.Add("SystemRestorePoint") }
+if ($Plan.TimeSyncUptime)     { $SelectedList.Add("TimeSyncUptime") }
 if ($Plan.WindowsUpdate) {
     $wuDesc = if ($Plan.WuDrivers) { "WindowsUpdate(+Drivers)" } else { "WindowsUpdate(SoftwareOnly)" }
-    $SelectedList += $wuDesc
+    $SelectedList.Add($wuDesc)
 }
-if ($Plan.DefenderUpdates)    { $SelectedList += "DefenderUpdates" }
-if ($Plan.StoreUpdates)       { $SelectedList += "StoreUpdates" }
-if ($Plan.OfficeUpdates)      { $SelectedList += "OfficeUpdates" }
+if ($Plan.DefenderUpdates)    { $SelectedList.Add("DefenderUpdates") }
+if ($Plan.StoreUpdates)       { $SelectedList.Add("StoreUpdates") }
+if ($Plan.OfficeUpdates)      { $SelectedList.Add("OfficeUpdates") }
 if ($Plan.WingetUpdates) {
-    $wgOpts = @()
-    if ($Plan.WingetMachine) { $wgOpts += "Machine" }
-    if ($Plan.WingetUser)    { $wgOpts += "User" }
+    $wgOpts = New-Object System.Collections.Generic.List[string]
+    if ($Plan.WingetMachine) { $wgOpts.Add("Machine") }
+    if ($Plan.WingetUser)    { $wgOpts.Add("User") }
     if ($wgOpts.Count -gt 0) {
-        $SelectedList += ("Winget({0})" -f ($wgOpts -join ","))
+        $SelectedList.Add(("Winget({0})" -f ($wgOpts -join ",")))
     }
 }
-if ($Plan.WslUpdate)          { $SelectedList += "WSLUpdate" }
-if ($Plan.WslDistroPackages)  { $SelectedList += "WSLDistroPackages" }
-if ($Plan.WinSxsCleanup)      { $SelectedList += "WinSxSCleanup" }
+if ($Plan.WslUpdate)          { $SelectedList.Add("WSLUpdate") }
+if ($Plan.WslDistroPackages)  { $SelectedList.Add("WSLDistroPackages") }
+if ($Plan.WinSxsCleanup)      { $SelectedList.Add("WinSxSCleanup") }
 if ($Plan.DiskCleanup) {
-    $dcOpts = @()
-    if ($Plan.CleanRecycleBin)      { $dcOpts += "RecycleBin" }
-    if ($Plan.CleanPreviousWindows) { $dcOpts += "PreviousWindows" }
+    $dcOpts = New-Object System.Collections.Generic.List[string]
+    if ($Plan.CleanRecycleBin)      { $dcOpts.Add("RecycleBin") }
+    if ($Plan.CleanPreviousWindows) { $dcOpts.Add("PreviousWindows") }
     $dcDesc = if ($dcOpts.Count -gt 0) { "DiskCleanup(+$($dcOpts -join ','))" } else { "DiskCleanup(SafeBaseOnly)" }
-    $SelectedList += $dcDesc
+    $SelectedList.Add($dcDesc)
 }
-if ($Plan.TempCacheSweep)     { $SelectedList += "TempCacheSweep" }
-if ($Plan.SpoolerBitsCleanup) { $SelectedList += "SpoolerBitsCleanup" }
-if ($Plan.WslVhdxCompact)     { $SelectedList += "WSLVhdxCompact" }
-if ($Plan.SsdRetrim)          { $SelectedList += "SSDRetrim" }
-if ($Plan.WmiServicesCheck)   { $SelectedList += "WmiServicesCheck" }
-if ($Plan.DriveSmartCheck)    { $SelectedList += "DriveSmartCheck" }
-if ($Plan.DeviceManagerCheck) { $SelectedList += "DeviceManagerCheck" }
-if ($Plan.DefenderQuickScan)  { $SelectedList += "DefenderQuickScan" }
-if ($Plan.NtfsScan)           { $SelectedList += "NTFSScan" }
-if ($Plan.DismCheck)          { $SelectedList += "DISM" }
-if ($Plan.SfcScan)            { $SelectedList += "SFC" }
+if ($Plan.TempCacheSweep)     { $SelectedList.Add("TempCacheSweep") }
+if ($Plan.SpoolerBitsCleanup) { $SelectedList.Add("SpoolerBitsCleanup") }
+if ($Plan.WslVhdxCompact)     { $SelectedList.Add("WSLVhdxCompact") }
+if ($Plan.SsdRetrim)          { $SelectedList.Add("SSDRetrim") }
+if ($Plan.WmiServicesCheck)   { $SelectedList.Add("WmiServicesCheck") }
+if ($Plan.DriveSmartCheck)    { $SelectedList.Add("DriveSmartCheck") }
+if ($Plan.DeviceManagerCheck) { $SelectedList.Add("DeviceManagerCheck") }
+if ($Plan.DefenderQuickScan)  { $SelectedList.Add("DefenderQuickScan") }
+if ($Plan.NtfsScan)           { $SelectedList.Add("NTFSScan") }
+if ($Plan.DismCheck)          { $SelectedList.Add("DISM") }
+if ($Plan.SfcScan)            { $SelectedList.Add("SFC") }
 
 Write-Log ("Selected maintenance plan: {0}" -f ($SelectedList -join ", ")) "INFO"
 Write-Host "Running selected tasks unattended: $($SelectedList -join ', ')" -ForegroundColor Cyan
@@ -6205,7 +6419,9 @@ Invoke-MaintenanceTask -TaskName "Windows Time & Uptime Check" -EstTime "1-5 Sec
         if ($bootEv -and $bootEv.Properties -and $bootEv.Properties.Count -ge 1) {
             $bootTypeVal = [int]$bootEv.Properties[0].Value
         }
-    } catch {}
+    } catch {
+        # Kernel-Boot Event ID 27 may be absent if System event log was cleared.
+    }
 
     $uptime = Get-KernelUptimeAssessment -LastBootUpTime $lastBootDt -ThresholdDays 14 -LastBootType $bootTypeVal
     if (-not $uptime.Available) {
@@ -6217,7 +6433,7 @@ Invoke-MaintenanceTask -TaskName "Windows Time & Uptime Check" -EstTime "1-5 Sec
 
     $bootStr = ([datetime]$lastBootDt).ToString("yyyy-MM-dd HH:mm")
     if ($uptime.ExceedsThreshold) {
-        $Global:RebootReasons += $uptime.RebootReason
+        $Global:RebootReasons.Add($uptime.RebootReason)
         Write-Log ("Kernel uptime is {0} days (>= 14-day threshold; last full kernel boot: {1}, mode: {2}). Full Restart recommended." -f $uptime.UptimeDays, $bootStr, $uptime.BootModeLabel) "WARNING"
         Write-Host (" -> Warning: Kernel uptime is {0} days (last full restart: {1}, {2}). Windows Shutdown uses Fast Startup hibernation; a full Restart will be recommended after summary." -f $uptime.UptimeDays, $bootStr, $uptime.BootModeLabel) -ForegroundColor Yellow
         $Global:CurrentTaskStatus = "Warning"
@@ -6260,17 +6476,15 @@ Invoke-MaintenanceTask -TaskName "Windows Update" -EstTime "5-15 Minutes" -Actio
     $PauseKeys = @("PauseUpdatesExpiryTime", "PauseQualityUpdatesEndTime", "PauseFeatureUpdatesEndTime")
     $pausedUntil = $null
 
-    foreach ($Key in $PauseKeys) {
-        $expiry = (Get-ItemProperty -Path $uxSettingsPath -Name $Key -ErrorAction SilentlyContinue).$Key
+    foreach ($pauseKey in $PauseKeys) {
+        $expiry = (Get-ItemProperty -Path $uxSettingsPath -Name $pauseKey -ErrorAction SilentlyContinue).$pauseKey
         if ($expiry) {
-            try {
-                $expiryDate = [datetime]$expiry
-                if ($expiryDate -gt (Get-Date)) {
-                    if ($null -eq $pausedUntil -or $expiryDate -gt $pausedUntil) {
-                        $pausedUntil = $expiryDate
-                    }
+            $expiryDate = [datetime]::MinValue
+            if ([datetime]::TryParse([string]$expiry, [ref]$expiryDate) -and $expiryDate -gt (Get-Date)) {
+                if ($null -eq $pausedUntil -or $expiryDate -gt $pausedUntil) {
+                    $pausedUntil = $expiryDate
                 }
-            } catch {}
+            }
         }
     }
     
@@ -6340,7 +6554,7 @@ Invoke-MaintenanceTask -TaskName "Windows Update" -EstTime "5-15 Minutes" -Actio
 
     Write-Log "Found $($SearchResult.Updates.Count) raw update candidate(s) from Windows Update:" "INFO"
     $UpdatesToInstall = New-Object -ComObject Microsoft.Update.UpdateColl
-    $QueuedTitles = @()
+    $QueuedTitles = New-Object System.Collections.Generic.List[string]
     $SkippedOptionalDrivers = 0
 
     foreach ($Update in $SearchResult.Updates) {
@@ -6349,7 +6563,7 @@ Invoke-MaintenanceTask -TaskName "Windows Update" -EstTime "5-15 Minutes" -Actio
 
         if ($isDriver) {
             $isBrowseOnly = $false
-            try { $isBrowseOnly = [bool]$Update.BrowseOnly } catch {}
+            try { $isBrowseOnly = [bool]$Update.BrowseOnly } catch { <# Optional COM property on some driver updates. #> }
             if ($isBrowseOnly) {
                 $SkippedOptionalDrivers++
                 Write-Log "  Skipped optional driver (BrowseOnly=True): $title" "INFO"
@@ -6357,10 +6571,11 @@ Invoke-MaintenanceTask -TaskName "Windows Update" -EstTime "5-15 Minutes" -Actio
             }
         }
 
-        $kbIds = @()
-        try {
-            foreach ($kb in $Update.KBArticleIDs) { $kbIds += "KB$kb" }
-        } catch {}
+        $kbIds = @(try {
+            foreach ($kbId in $Update.KBArticleIDs) { "KB$kbId" }
+        } catch {
+            # Best-effort COM KBArticleIDs enumeration.
+        })
         $kbSuffix = if ($kbIds.Count -gt 0) { " [$($kbIds -join ', ')]" } else { "" }
 
         $typePrefix = if ($isDriver) { "[Driver/Firmware] " } else { "" }
@@ -6368,7 +6583,7 @@ Invoke-MaintenanceTask -TaskName "Windows Update" -EstTime "5-15 Minutes" -Actio
         Write-Host "  - $typePrefix$title$kbSuffix" -ForegroundColor Gray
         if (-not $Update.EulaAccepted) { $Update.AcceptEula() }
         $UpdatesToInstall.Add($Update) | Out-Null
-        $QueuedTitles += "$typePrefix$title$kbSuffix"
+        $QueuedTitles.Add("$typePrefix$title$kbSuffix")
     }
 
     if ($SkippedOptionalDrivers -gt 0) {
@@ -6394,7 +6609,7 @@ Invoke-MaintenanceTask -TaskName "Windows Update" -EstTime "5-15 Minutes" -Actio
     $Result = $Installer.Install()
 
     if ($Result.RebootRequired) {
-        $Global:RebootReasons += "Windows Update requires a reboot"
+        $Global:RebootReasons.Add("Windows Update requires a reboot")
         Write-Log "Windows Update indicated a reboot is required." "WARNING"
     }
 
@@ -6517,12 +6732,12 @@ Invoke-MaintenanceTask -TaskName "Microsoft Store Updates" -EstTime "2-5 Minutes
         $map = @{}
         try {
             $pkgs = @(Get-AppxPackage -ErrorAction Stop)
-            foreach ($p in $pkgs) {
-                $key = "{0}|{1}" -f $p.Name, $p.Architecture
+            foreach ($appxPkg in $pkgs) {
+                $key = "{0}|{1}" -f $appxPkg.Name, $appxPkg.Architecture
                 $map[$key] = [PSCustomObject]@{
-                    Name         = $p.Name
-                    Architecture = $p.Architecture
-                    Version      = $p.Version
+                    Name         = $appxPkg.Name
+                    Architecture = $appxPkg.Architecture
+                    Version      = $appxPkg.Version
                 }
             }
         } catch {
@@ -6588,10 +6803,10 @@ Invoke-MaintenanceTask -TaskName "Microsoft Store Updates" -EstTime "2-5 Minutes
         $SawZeroScan = $false
         $UsedCooldownCache = $false
 
-        foreach ($ev in $StoreEvents) {
-            $msg = $ev.Message
-            if ([string]::IsNullOrWhiteSpace($msg) -and $ev.Properties) {
-                $msg = ($ev.Properties | ForEach-Object { $_.Value }) -join " "
+        foreach ($storeEvent in $StoreEvents) {
+            $msg = $storeEvent.Message
+            if ([string]::IsNullOrWhiteSpace($msg) -and $storeEvent.Properties) {
+                $msg = ($storeEvent.Properties | ForEach-Object { $_.Value }) -join " "
             }
             if ([string]::IsNullOrWhiteSpace($msg)) { continue }
 
@@ -6652,10 +6867,12 @@ Invoke-MaintenanceTask -TaskName "Microsoft Store Updates" -EstTime "2-5 Minutes
         try {
             $svcObj = Get-CimInstance -ClassName Win32_Service -Filter "Name='InstallService'" -ErrorAction SilentlyContinue
             if ($svcObj -and $svcObj.ProcessId -gt 0) {
-                $p = Get-Process -Id $svcObj.ProcessId -ErrorAction SilentlyContinue
-                if ($p) { return [double]$p.CPU }
+                $svcProc = Get-Process -Id $svcObj.ProcessId -ErrorAction SilentlyContinue
+                if ($svcProc) { return [double]$svcProc.CPU }
             }
-        } catch {}
+        } catch {
+            # InstallService process may restart or exit between polls.
+        }
         return $null
     }
 
@@ -6686,7 +6903,9 @@ Invoke-MaintenanceTask -TaskName "Microsoft Store Updates" -EstTime "2-5 Minutes
                 if ($appxEv.Count -gt 0) {
                     $IsActive = $true
                 }
-            } catch {}
+            } catch {
+                # Event channel may report no matching events in the current 3s window.
+            }
         }
 
         $LastEventCheck = $Now
@@ -6714,28 +6933,28 @@ Invoke-MaintenanceTask -TaskName "Microsoft Store Updates" -EstTime "2-5 Minutes
 
     # Diff installed AppX versions before vs. after to log updated Store apps (only when both snapshots succeeded)
     $AfterAppx = & $GetAppxSnapshot
-    $UpdatedApps = @()
-    if ($BeforeAppx.Count -gt 0 -and $AfterAppx.Count -gt 0) {
+    $UpdatedApps = @(if ($BeforeAppx.Count -gt 0 -and $AfterAppx.Count -gt 0) {
         foreach ($key in $AfterAppx.Keys) {
             $afterPkg = $AfterAppx[$key]
             if ($BeforeAppx.ContainsKey($key)) {
                 $beforePkg = $BeforeAppx[$key]
                 if ($beforePkg.Version -ne $afterPkg.Version) {
-                    $UpdatedApps += [PSCustomObject]@{
+                    [PSCustomObject]@{
                         Name       = $afterPkg.Name
                         OldVersion = $beforePkg.Version
                         NewVersion = $afterPkg.Version
                     }
                 }
             } else {
-                $UpdatedApps += [PSCustomObject]@{
+                [PSCustomObject]@{
                     Name       = $afterPkg.Name
                     OldVersion = "New"
                     NewVersion = $afterPkg.Version
                 }
             }
         }
-    } elseif ($BeforeAppx.Count -eq 0 -or $AfterAppx.Count -eq 0) {
+    })
+    if ($BeforeAppx.Count -eq 0 -or $AfterAppx.Count -eq 0) {
         Write-Log "Skipped AppX before/after version diff because one of the package snapshots was unavailable (Before=$($BeforeAppx.Count), After=$($AfterAppx.Count))." "WARNING"
     }
 
@@ -6927,68 +7146,39 @@ Invoke-MaintenanceTask -TaskName "WSL Platform & Kernel Update" -EstTime "10-60 
     Write-Log "Current WSL version: $($beforeWsl.WslVersion) | Kernel: $($beforeWsl.KernelVersion)" "INFO"
     Write-Host "Checking for WSL updates (current: WSL $($beforeWsl.WslVersion), Kernel $($beforeWsl.KernelVersion))..." -ForegroundColor Cyan
 
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = $beforeWsl.WslPath
-    $psi.Arguments = "--update"
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardInput = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.CreateNoWindow = $true
-    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
-    $psi.EnvironmentVariables["WSL_UTF8"] = "1"
-
-    $proc = New-Object System.Diagnostics.Process
-    $proc.StartInfo = $psi
-    $proc.Start() | Out-Null
-    try { $proc.StandardInput.Close() } catch {}
-
-    $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
-    $stderrTask = $proc.StandardError.ReadToEndAsync()
-    $wslUpdSw = [System.Diagnostics.Stopwatch]::StartNew()
     $wslUpdTimeoutSec = 600
-    $nextBeatSec = 15
-    $wslTimedOut = $false
-    $stdout = ""
-    $stderr = ""
-    $exitCode = -1
-
-    try {
-        while (-not $proc.WaitForExit(1000)) {
-            if ($wslUpdSw.Elapsed.TotalSeconds -ge $wslUpdTimeoutSec) {
-                $wslTimedOut = $true
-                try { $proc.Kill() } catch {}
-                break
-            }
-            if ($wslUpdSw.Elapsed.TotalSeconds -ge $nextBeatSec) {
-                Write-Host (" -> Still updating WSL platform ({0:mm\:ss} elapsed)..." -f $wslUpdSw.Elapsed) -ForegroundColor Gray
-                $nextBeatSec += 15
-            }
+    $wslUpdParams = @{
+        FilePath                 = $beforeWsl.WslPath
+        Arguments                = "--update"
+        TimeoutSeconds           = $wslUpdTimeoutSec
+        CloseStandardInput       = $true
+        UseUtf8Output            = $true
+        StripNullChars           = $true
+        EnvironmentVariables     = @{ WSL_UTF8 = "1" }
+        HeartbeatIntervalSeconds = 15
+        OnHeartbeat              = {
+            param($elapsed)
+            Write-Host (" -> Still updating WSL platform ({0:mm\:ss} elapsed)..." -f $elapsed) -ForegroundColor Gray
         }
-        if (-not $wslTimedOut) {
-            $stdout = if ($stdoutTask.Wait(5000)) { ($stdoutTask.GetAwaiter().GetResult() -replace "`0", "").Trim() } else { "" }
-            $stderr = if ($stderrTask.Wait(5000)) { ($stderrTask.GetAwaiter().GetResult() -replace "`0", "").Trim() } else { "" }
-            $exitCode = [int]$proc.ExitCode
-        }
-    } finally {
-        $wslUpdSw.Stop()
-        try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
-        $proc.Dispose()
     }
+    $wslUpdRun = Invoke-BoundedProcess @wslUpdParams
 
-    if ($wslTimedOut) {
+    if ($wslUpdRun.TimedOut) {
         Write-Log "wsl.exe --update timed out after 10 minutes and was terminated." "WARNING"
         Write-Host " -> Warning: wsl.exe --update timed out after 10 minutes." -ForegroundColor Yellow
         $Global:CurrentTaskStatus = "Warning"
         return
     }
 
-    foreach ($ln in ($stdout -split "`r?`n")) {
-        $t = $ln.Trim()
-        if ($t) {
-            Write-Log "  [wsl --update] $t" "INFO"
-            Write-Host "  $t" -ForegroundColor Gray
+    $stdout   = $wslUpdRun.StdOut.Trim()
+    $stderr   = $wslUpdRun.StdErr.Trim()
+    $exitCode = $wslUpdRun.ExitCode
+
+    foreach ($wslLine in ($stdout -split "`r?`n")) {
+        $trimmedLine = $wslLine.Trim()
+        if ($trimmedLine) {
+            Write-Log "  [wsl --update] $trimmedLine" "INFO"
+            Write-Host "  $trimmedLine" -ForegroundColor Gray
         }
     }
 
@@ -7063,57 +7253,34 @@ Invoke-MaintenanceTask -TaskName "WSL Distro Package Upgrades" -EstTime "30 Seco
         Write-Log "  Starting inside-distro package upgrade for '$($distro.Name)'..." "INFO"
         Write-Host "  - Upgrading '$($distro.Name)'..." -ForegroundColor Cyan
 
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $wslState.WslPath
-        $psi.Arguments = Format-WslExecArguments -DistroGuid $distro.Guid -DistroName $distro.Name -PosixCommand $posixUpgradeCmd
-        $psi.UseShellExecute = $false
-        $psi.RedirectStandardInput = $true
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-        $psi.CreateNoWindow = $true
-        $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
-        $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
-        $psi.EnvironmentVariables["WSL_UTF8"] = "1"
-
-        $proc = New-Object System.Diagnostics.Process
-        $proc.StartInfo = $psi
-        $proc.Start() | Out-Null
-        try { $proc.StandardInput.Close() } catch {}
-
-        $outTask = $proc.StandardOutput.ReadToEndAsync()
-        $errTask = $proc.StandardError.ReadToEndAsync()
-        $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $nextBeatSec = 15
-        $timedOut = $false
-
-        try {
-            while (-not $proc.WaitForExit(1000)) {
-                if ($sw.Elapsed.TotalSeconds -ge $distroTimeoutSec) {
-                    $timedOut = $true
-                    try { $proc.Kill() } catch {}
-                    break
-                }
-                if ($sw.Elapsed.TotalSeconds -ge $nextBeatSec) {
-                    Write-Host ("    Still upgrading packages in '{0}' ({1:mm\:ss} elapsed)..." -f $distro.Name, $sw.Elapsed) -ForegroundColor Gray
-                    $nextBeatSec += 15
-                }
+        $distroNameForBeat = $distro.Name
+        $distroExecParams = @{
+            FilePath                 = $wslState.WslPath
+            Arguments                = Format-WslExecArguments -DistroGuid $distro.Guid -DistroName $distro.Name -PosixCommand $posixUpgradeCmd
+            TimeoutSeconds           = $distroTimeoutSec
+            CloseStandardInput       = $true
+            UseUtf8Output            = $true
+            StripNullChars           = $true
+            EnvironmentVariables     = @{ WSL_UTF8 = "1" }
+            HeartbeatIntervalSeconds = 15
+            OnHeartbeat              = {
+                param($elapsed)
+                Write-Host ("    Still upgrading packages in '{0}' ({1:mm\:ss} elapsed)..." -f $distroNameForBeat, $elapsed) -ForegroundColor Gray
             }
-
-            if ($timedOut) {
-                $warnCount++
-                try { Invoke-BoundedWslCommand -WslPath $wslState.WslPath -Arguments (Format-WslTerminateArguments -DistroName $distro.Name) -TimeoutSeconds 15 | Out-Null } catch {}
-                Write-Log "  WSL package upgrade in '$($distro.Name)' timed out after 10 minutes and was terminated." "WARNING"
-                Write-Host "    Warning: '$($distro.Name)' timed out after 10 minutes (terminated)." -ForegroundColor Yellow
-                continue
-            }
-
-            $stdout = ($outTask.GetAwaiter().GetResult() -replace "`0", "").Trim()
-            $stderr = ($errTask.GetAwaiter().GetResult() -replace "`0", "").Trim()
-            $code   = [int]$proc.ExitCode
-        } finally {
-            $sw.Stop()
-            $proc.Dispose()
         }
+        $distroRun = Invoke-BoundedProcess @distroExecParams
+
+        if ($distroRun.TimedOut) {
+            $warnCount++
+            try { Invoke-BoundedWslCommand -WslPath $wslState.WslPath -Arguments (Format-WslTerminateArguments -DistroName $distro.Name) -TimeoutSeconds 15 | Out-Null } catch { <# Best-effort terminate on timeout. #> }
+            Write-Log "  WSL package upgrade in '$($distro.Name)' timed out after 10 minutes and was terminated." "WARNING"
+            Write-Host "    Warning: '$($distro.Name)' timed out after 10 minutes (terminated)." -ForegroundColor Yellow
+            continue
+        }
+
+        $stdout = $distroRun.StdOut.Trim()
+        $stderr = $distroRun.StdErr.Trim()
+        $code   = $distroRun.ExitCode
 
         if ($code -eq 42 -or $stdout -match 'WINDETOX_NO_PKG_MGR') {
             Write-Log "  Skipped '$($distro.Name)': no supported package manager (apt-get/dnf/apk/pacman/zypper) found." "INFO"
@@ -7155,7 +7322,7 @@ if ($Plan.WinSxsCleanup) {
 Invoke-MaintenanceTask -TaskName "WinSxS Component Store Cleanup" -EstTime "1-5 Minutes" -Action {
     $srvReboot = Test-IsServicingRebootPending
     if ($srvReboot.Pending) {
-        $Global:RebootReasons += "Pending Windows servicing reboot must complete before WinSxS Component Store Cleanup"
+        $Global:RebootReasons.Add("Pending Windows servicing reboot must complete before WinSxS Component Store Cleanup")
         Write-Log "Deferred WinSxS Component Store Cleanup because a Windows servicing reboot is pending ($($srvReboot.Summary)). Reboot first, then re-run." "WARNING"
         Write-Host " -> Deferred: A Windows servicing reboot is pending. Reboot first, then re-run WinSxS cleanup." -ForegroundColor Yellow
         $Global:CurrentTaskStatus = "Warning"
@@ -7165,34 +7332,26 @@ Invoke-MaintenanceTask -TaskName "WinSxS Component Store Cleanup" -EstTime "1-5 
     Write-Log "Running DISM /AnalyzeComponentStore /English..." "INFO"
     Write-Host "Analyzing Windows Component Store (WinSxS)..." -ForegroundColor Cyan
 
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = "dism.exe"
-    $psi.Arguments = "/Online /Cleanup-Image /AnalyzeComponentStore /English"
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.CreateNoWindow = $true
-
-    $proc = New-Object System.Diagnostics.Process
-    $proc.StartInfo = $psi
-    $proc.Start() | Out-Null
-    $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
-    $stderrTask = $proc.StandardError.ReadToEndAsync()
-
-    $analyzeSw = [System.Diagnostics.Stopwatch]::StartNew()
-    $nextBeatSec = 15
-    while (-not $proc.WaitForExit(1000)) {
-        if ($analyzeSw.Elapsed.TotalSeconds -ge $nextBeatSec) {
-            Write-Host (" -> Still analyzing WinSxS component store ({0:mm\:ss} elapsed)..." -f $analyzeSw.Elapsed) -ForegroundColor Gray
-            $nextBeatSec += 15
+    $analyzeParams = @{
+        FilePath                 = "dism.exe"
+        Arguments                = "/Online /Cleanup-Image /AnalyzeComponentStore /English"
+        TimeoutSeconds           = 1800
+        HeartbeatIntervalSeconds = 15
+        OnHeartbeat              = {
+            param($elapsed)
+            Write-Host (" -> Still analyzing WinSxS component store ({0:mm\:ss} elapsed)..." -f $elapsed) -ForegroundColor Gray
         }
     }
-    $analyzeSw.Stop()
-
-    $stdout = $stdoutTask.GetAwaiter().GetResult()
-    $stderr = $stderrTask.GetAwaiter().GetResult()
-    $analyzeExit = [int]$proc.ExitCode
-    $proc.Dispose()
+    $analyzeRun = Invoke-BoundedProcess @analyzeParams
+    if ($analyzeRun.TimedOut) {
+        Write-Log "DISM /AnalyzeComponentStore timed out after 30 minutes and was terminated." "WARNING"
+        Write-Host " -> Warning: DISM /AnalyzeComponentStore timed out after 30 minutes." -ForegroundColor Yellow
+        $Global:CurrentTaskStatus = "Warning"
+        return
+    }
+    $stdout      = $analyzeRun.StdOut
+    $stderr      = $analyzeRun.StdErr
+    $analyzeExit = $analyzeRun.ExitCode
 
     if ($analyzeExit -ne 0) {
         $analyzeHex = "0x$($analyzeExit.ToString('X8'))"
@@ -7201,7 +7360,7 @@ Invoke-MaintenanceTask -TaskName "WinSxS Component Store Cleanup" -EstTime "1-5 
 
     $info = Parse-DismAnalyzeOutput -OutputText $stdout
     $recLabel = if ($null -eq $info.CleanupRecommended) { "Unknown" } elseif ($info.CleanupRecommended) { "Yes" } else { "No" }
-    Write-Log ("WinSxS Analysis: ActualSize={0} | Backups={1} | ReclaimablePackages={2} | CleanupRecommended={3}" -f `
+    Write-Log ("WinSxS Analysis: ActualSize={0} | Backups={1} | ReclaimablePackages={2} | CleanupRecommended={3}" -f
         $info.ActualSize, $info.BackupsSize, $info.ReclaimablePackages, $recLabel) "INFO"
     Write-Host (" -> WinSxS Size: {0} (Backups: {1}, Cleanup Recommended: {2})" -f $info.ActualSize, $info.BackupsSize, $recLabel) -ForegroundColor Gray
 
@@ -7223,7 +7382,6 @@ Invoke-MaintenanceTask -TaskName "WinSxS Component Store Cleanup" -EstTime "1-5 
         while (-not $cleanProc.WaitForExit(1000)) {
             if ($dismCleanSw.Elapsed.TotalMinutes -ge 45) {
                 $dismCleanTimedOut = $true
-                try { $cleanProc.Kill() } catch {}
                 break
             }
         }
@@ -7232,8 +7390,7 @@ Invoke-MaintenanceTask -TaskName "WinSxS Component Store Cleanup" -EstTime "1-5 
         }
     } finally {
         $dismCleanSw.Stop()
-        try { if (-not $cleanProc.HasExited) { $cleanProc.Kill() } } catch {}
-        try { $cleanProc.Dispose() } catch {}
+        Close-ManagedProcess -Process $cleanProc
     }
     if ($dismCleanTimedOut) {
         Write-Log "DISM /StartComponentCleanup timed out after 45 minutes and was terminated." "WARNING"
@@ -7245,7 +7402,7 @@ Invoke-MaintenanceTask -TaskName "WinSxS Component Store Cleanup" -EstTime "1-5 
         throw "DISM /StartComponentCleanup failed with exit code $cleanExit (0x$($cleanExit.ToString('X8')))."
     }
     if ($cleanExit -eq 3010) {
-        $Global:RebootReasons += "WinSxS Component Store Cleanup requested a reboot"
+        $Global:RebootReasons.Add("WinSxS Component Store Cleanup requested a reboot")
     }
 
     $freeAfter = Get-SystemDriveFreeBytes
@@ -7263,22 +7420,24 @@ Invoke-MaintenanceTask -TaskName "Disk Cleanup" -EstTime "2-10 Minutes (+20 if W
     $RegistryPath = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VolumeCaches"
     $Keys = @(Get-ChildItem -Path $RegistryPath)
     $KeyMap = @{}
-    foreach ($k in $Keys) { $KeyMap[$k.PSChildName] = $k.PSPath }
+    foreach ($cacheKey in $Keys) { $KeyMap[$cacheKey.PSChildName] = $cacheKey.PSPath }
 
-    $CachePlan = Get-VolumeCachePlan `
-        -KeyNames @($Keys | Select-Object -ExpandProperty PSChildName) `
-        -CleanRecycleBin $Plan.CleanRecycleBin `
-        -CleanPreviousWindows $Plan.CleanPreviousWindows
+    $cachePlanParams = @{
+        KeyNames             = @($Keys | Select-Object -ExpandProperty PSChildName)
+        CleanRecycleBin      = $Plan.CleanRecycleBin
+        CleanPreviousWindows = $Plan.CleanPreviousWindows
+    }
+    $CachePlan = Get-VolumeCachePlan @cachePlanParams
 
     $EnabledCount = 0
-    $ExcludedKeys = @()
+    $ExcludedKeys = New-Object System.Collections.Generic.List[string]
     foreach ($entry in $CachePlan) {
         $regKeyPath = $KeyMap[$entry.KeyName]
         New-ItemProperty -Path $regKeyPath -Name "StateFlags$StateFlag" -Value $entry.StateValue -PropertyType DWord -Force | Out-Null
         if ($entry.StateValue -eq 2) {
             $EnabledCount++
         } else {
-            $ExcludedKeys += $entry.KeyName
+            $ExcludedKeys.Add($entry.KeyName)
         }
     }
 
@@ -7299,7 +7458,6 @@ Invoke-MaintenanceTask -TaskName "Disk Cleanup" -EstTime "2-10 Minutes (+20 if W
         while (-not $cleanProc.WaitForExit(1000)) {
             if ($cleanSw.Elapsed.TotalMinutes -ge $cleanTimeoutMin) {
                 $cleanTimedOut = $true
-                try { $cleanProc.Kill() } catch {}
                 break
             }
             if ($cleanSw.Elapsed.TotalSeconds -ge $nextHeartbeatSec) {
@@ -7309,8 +7467,7 @@ Invoke-MaintenanceTask -TaskName "Disk Cleanup" -EstTime "2-10 Minutes (+20 if W
         }
     } finally {
         $cleanSw.Stop()
-        try { if ($cleanProc -and (-not $cleanProc.HasExited)) { $cleanProc.Kill() } } catch {}
-        try { $cleanProc.Dispose() } catch {}
+        Close-ManagedProcess -Process $cleanProc
     }
 
     $freeAfter = Get-SystemDriveFreeBytes
@@ -7344,8 +7501,8 @@ Invoke-MaintenanceTask -TaskName "Temp, WinGet & Cache Cleanup" -EstTime "10-30 
     Write-Log ("Multi-profile Temp/WER/WinGet sweep across {0} local user profile(s): {1}" -f $userProfiles.Count, $profNames) "INFO"
     Write-Host ("Sweeping abandoned temp files (>24h), CrashDumps, WER, WinGet caches ({0} profile(s): {1}), WU cache, and DO cache..." -f [Math]::Max(1, $userProfiles.Count), $profNames) -ForegroundColor Cyan
 
-    foreach ($t in $targets) {
-        $res = Invoke-SafeFolderSweep -Path $t.Path -OlderThan $t.OlderThan -ExcludeSubdirNames $t.Exclude
+    foreach ($sweepTarget in $targets) {
+        $res = Invoke-SafeFolderSweep -Path $sweepTarget.Path -OlderThan $sweepTarget.OlderThan -ExcludeSubdirNames $sweepTarget.Exclude
         if (-not $res.Exists) { continue }
 
         $totalFilesDeleted   += $res.DeletedFiles
@@ -7354,10 +7511,10 @@ Invoke-MaintenanceTask -TaskName "Temp, WinGet & Cache Cleanup" -EstTime "10-30 
         $totalReparseSkipped += $res.SkippedReparse
 
         $sizeStr = Format-ByteSize -Bytes $res.DeletedBytes
-        Write-Log ("  {0}: deleted {1} file(s), {2} dir(s) ({3}); skipped locked={4}, recent={5}, reparse={6}" -f `
-            $t.Label, $res.DeletedFiles, $res.DeletedDirs, $sizeStr, $res.SkippedLocked, $res.SkippedRecent, $res.SkippedReparse) "INFO"
+        Write-Log ("  {0}: deleted {1} file(s), {2} dir(s) ({3}); skipped locked={4}, recent={5}, reparse={6}" -f
+            $sweepTarget.Label, $res.DeletedFiles, $res.DeletedDirs, $sizeStr, $res.SkippedLocked, $res.SkippedRecent, $res.SkippedReparse) "INFO"
         if ($res.DeletedFiles -gt 0 -or $res.DeletedDirs -gt 0) {
-            Write-Host ("  - {0}: removed {1} file(s) ({2})" -f $t.Label, $res.DeletedFiles, $sizeStr) -ForegroundColor Gray
+            Write-Host ("  - {0}: removed {1} file(s) ({2})" -f $sweepTarget.Label, $res.DeletedFiles, $sizeStr) -ForegroundColor Gray
         }
     }
 
@@ -7366,11 +7523,13 @@ Invoke-MaintenanceTask -TaskName "Temp, WinGet & Cache Cleanup" -EstTime "10-30 
     $srvRebootState = Test-IsServicingRebootPending
     $wuTaskEntry    = $Global:Results | Where-Object { $_.Task -eq "Windows Update" } | Select-Object -Last 1
     $wuTaskStatus   = if ($wuTaskEntry) { [string]$wuTaskEntry.Status } else { "" }
-    $wuPolicy       = Get-WuDownloadCacheCleanupPolicy `
-        -ServicingRebootPending $srvRebootState.Pending `
-        -ServicingRebootSummary $srvRebootState.Summary `
-        -WindowsUpdateTaskStatus $wuTaskStatus `
-        -Cutoff24h $cutoff24h
+    $wuPolicyParams = @{
+        ServicingRebootPending  = $srvRebootState.Pending
+        ServicingRebootSummary  = $srvRebootState.Summary
+        WindowsUpdateTaskStatus = $wuTaskStatus
+        Cutoff24h               = $cutoff24h
+    }
+    $wuPolicy       = Get-WuDownloadCacheCleanupPolicy @wuPolicyParams
 
     if (-not $wuPolicy.AllowCleanup) {
         Write-Log "  Windows Update Download Cache: skipped ($($wuPolicy.Reason))." "INFO"
@@ -7384,7 +7543,7 @@ Invoke-MaintenanceTask -TaskName "Temp, WinGet & Cache Cleanup" -EstTime "10-30 
             $totalReparseSkipped += $wuRes.SkippedReparse
 
             $wuSizeStr = Format-ByteSize -Bytes $wuRes.DeletedBytes
-            Write-Log ("  {0}: deleted {1} file(s), {2} dir(s) ({3}); skipped locked={4}, recent={5}, reparse={6}" -f `
+            Write-Log ("  {0}: deleted {1} file(s), {2} dir(s) ({3}); skipped locked={4}, recent={5}, reparse={6}" -f
                 $wuPolicy.ModeLabel, $wuRes.DeletedFiles, $wuRes.DeletedDirs, $wuSizeStr, $wuRes.SkippedLocked, $wuRes.SkippedRecent, $wuRes.SkippedReparse) "INFO"
             if ($wuRes.DeletedFiles -gt 0 -or $wuRes.DeletedDirs -gt 0) {
                 Write-Host ("  - {0}: removed {1} file(s) ({2})" -f $wuPolicy.ModeLabel, $wuRes.DeletedFiles, $wuSizeStr) -ForegroundColor Gray
@@ -7484,20 +7643,18 @@ Invoke-MaintenanceTask -TaskName "WSL2 Virtual Disk Compaction" -EstTime "15 Sec
     }
 
     $minVhdxBytes = 64MB
-    $candidates = @()
-    foreach ($d in $wsl2Distros) {
-        try {
-            $fi = Get-Item -LiteralPath $d.VhdxPath -Force -ErrorAction Stop
-            if ($fi.Length -ge $minVhdxBytes) {
-                $candidates += [PSCustomObject]@{
-                    Distro = $d
-                    Size   = [int64]$fi.Length
-                }
-            } else {
-                Write-Log ("  Skipping '{0}' ({1} < 64 MB; too small to benefit from compaction)." -f $d.Name, (Format-ByteSize -Bytes $fi.Length)) "INFO"
+    $candidates = @(foreach ($distroEntry in $wsl2Distros) {
+        $fileInfo = Get-Item -LiteralPath $distroEntry.VhdxPath -Force -ErrorAction SilentlyContinue
+        if (-not $fileInfo) { continue }
+        if ($fileInfo.Length -ge $minVhdxBytes) {
+            [PSCustomObject]@{
+                Distro = $distroEntry
+                Size   = [int64]$fileInfo.Length
             }
-        } catch {}
-    }
+        } else {
+            Write-Log ("  Skipping '{0}' ({1} < 64 MB; too small to benefit from compaction)." -f $distroEntry.Name, (Format-ByteSize -Bytes $fileInfo.Length)) "INFO"
+        }
+    })
 
     if ($candidates.Count -eq 0) {
         Write-Log "All discovered WSL2 virtual disks are under 64 MB; no compaction needed." "INFO"
@@ -7530,18 +7687,18 @@ Invoke-MaintenanceTask -TaskName "WSL2 Virtual Disk Compaction" -EstTime "15 Sec
     $dpTimeoutSec   = 600
 
     foreach ($entry in $candidates) {
-        $d        = $entry.Distro
-        $vhdxPath = $d.VhdxPath
+        $distroInfo = $entry.Distro
+        $vhdxPath   = $distroInfo.VhdxPath
 
-        if ($isDockerRunning -and $d.IsAppliance) {
+        if ($isDockerRunning -and $distroInfo.IsAppliance) {
             $warnCount++
-            Write-Log "  Skipped '$($d.Name)' ($vhdxPath): Docker Desktop is running. Quit Docker Desktop before compacting Docker's WSL2 disk." "WARNING"
-            Write-Host "  - Skipped '$($d.Name)': Docker Desktop is currently running." -ForegroundColor Yellow
+            Write-Log "  Skipped '$($distroInfo.Name)' ($vhdxPath): Docker Desktop is running. Quit Docker Desktop before compacting Docker's WSL2 disk." "WARNING"
+            Write-Host "  - Skipped '$($distroInfo.Name)': Docker Desktop is currently running." -ForegroundColor Yellow
             continue
         }
 
         if ($isDockerRunning) {
-            Invoke-BoundedWslCommand -WslPath $wslState.WslPath -Arguments (Format-WslTerminateArguments -DistroName $d.Name) -TimeoutSeconds 20 | Out-Null
+            Invoke-BoundedWslCommand -WslPath $wslState.WslPath -Arguments (Format-WslTerminateArguments -DistroName $distroInfo.Name) -TimeoutSeconds 20 | Out-Null
             Start-Sleep -Milliseconds 500
         }
 
@@ -7557,8 +7714,8 @@ Invoke-MaintenanceTask -TaskName "WSL2 Virtual Disk Compaction" -EstTime "15 Sec
         if ($isLocked) {
             $warnCount++
             $lockHint = if ($isDockerRunning) { "Docker Desktop is keeping the WSL2 VM active; quit Docker Desktop and re-run to compact." } else { "VHDX is still locked by another process/VM worker." }
-            Write-Log "  Could not compact '$($d.Name)' ($vhdxPath): file is currently locked. $lockHint" "WARNING"
-            Write-Host "  - Warning: '$($d.Name)' VHDX is still in use ($lockHint)" -ForegroundColor Yellow
+            Write-Log "  Could not compact '$($distroInfo.Name)' ($vhdxPath): file is currently locked. $lockHint" "WARNING"
+            Write-Host "  - Warning: '$($distroInfo.Name)' VHDX is still in use ($lockHint)" -ForegroundColor Yellow
             continue
         }
 
@@ -7570,72 +7727,50 @@ Invoke-MaintenanceTask -TaskName "WSL2 Virtual Disk Compaction" -EstTime "15 Sec
         $dpStarted = $false
         $dpCleanComplete = $false
 
-        Write-Log ("  Compacting '{0}' ({1}, current size: {2}) via diskpart..." -f $d.Name, $vhdxPath, (Format-ByteSize -Bytes $beforeBytes)) "INFO"
-        Write-Host ("  - Compacting '{0}' ({1})..." -f $d.Name, (Format-ByteSize -Bytes $beforeBytes)) -ForegroundColor Cyan
+        Write-Log ("  Compacting '{0}' ({1}, current size: {2}) via diskpart..." -f $distroInfo.Name, $vhdxPath, (Format-ByteSize -Bytes $beforeBytes)) "INFO"
+        Write-Host ("  - Compacting '{0}' ({1})..." -f $distroInfo.Name, (Format-ByteSize -Bytes $beforeBytes)) -ForegroundColor Cyan
 
         try {
             $dpBody = Build-DiskpartCompactScript -VhdxPath $vhdxPath
             [System.IO.File]::WriteAllText($tempDpScript, $dpBody, [System.Text.Encoding]::ASCII)
 
-            $psi = New-Object System.Diagnostics.ProcessStartInfo
-            $psi.FileName = $diskpartExe
-            $psi.Arguments = "/s `"$tempDpScript`""
-            $psi.UseShellExecute = $false
-            $psi.RedirectStandardOutput = $true
-            $psi.RedirectStandardError = $true
-            $psi.CreateNoWindow = $true
-
-            $proc = New-Object System.Diagnostics.Process
-            $proc.StartInfo = $psi
-            $proc.Start() | Out-Null
             $dpStarted = $true
-
-            $outTask = $proc.StandardOutput.ReadToEndAsync()
-            $errTask = $proc.StandardError.ReadToEndAsync()
-            $sw = [System.Diagnostics.Stopwatch]::StartNew()
-            $nextBeat = 15
-            $timedOut = $false
-
-            try {
-                while (-not $proc.WaitForExit(1000)) {
-                    if ($sw.Elapsed.TotalSeconds -ge $dpTimeoutSec) {
-                        $timedOut = $true
-                        try { $proc.Kill() } catch {}
-                        break
-                    }
-                    if ($sw.Elapsed.TotalSeconds -ge $nextBeat) {
-                        Write-Host ("    Still compacting '{0}' ({1:mm\:ss} elapsed)..." -f $d.Name, $sw.Elapsed) -ForegroundColor Gray
-                        $nextBeat += 15
-                    }
+            $distroLabelForBeat = $distroInfo.Name
+            $dpParams = @{
+                FilePath                 = $diskpartExe
+                Arguments                = "/s `"$tempDpScript`""
+                TimeoutSeconds           = $dpTimeoutSec
+                HeartbeatIntervalSeconds = 15
+                OnHeartbeat              = {
+                    param($elapsed)
+                    Write-Host ("    Still compacting '{0}' ({1:mm\:ss} elapsed)..." -f $distroLabelForBeat, $elapsed) -ForegroundColor Gray
                 }
-
-                if ($timedOut) {
-                    $warnCount++
-                    Write-Log "  diskpart compaction timed out after 10 minutes on '$($d.Name)' ($vhdxPath)." "WARNING"
-                    Write-Host "    Warning: diskpart timed out after 10 minutes on '$($d.Name)'." -ForegroundColor Yellow
-                    continue
-                }
-
-                $dpOut  = if ($outTask.Wait(5000)) { $outTask.GetAwaiter().GetResult() } else { "" }
-                $dpErr  = if ($errTask.Wait(5000)) { $errTask.GetAwaiter().GetResult() } else { "" }
-                $dpCode = [int]$proc.ExitCode
-                if ($dpCode -eq 0) { $dpCleanComplete = $true }
-            } finally {
-                $sw.Stop()
-                try { if (-not $proc.HasExited) { $proc.Kill() } } catch {}
-                $proc.Dispose()
             }
+            $dpRun = Invoke-BoundedProcess @dpParams
+
+            if ($dpRun.TimedOut) {
+                $warnCount++
+                Write-Log "  diskpart compaction timed out after 10 minutes on '$($distroInfo.Name)' ($vhdxPath)." "WARNING"
+                Write-Host "    Warning: diskpart timed out after 10 minutes on '$($distroInfo.Name)'." -ForegroundColor Yellow
+                continue
+            }
+
+            $dpOut  = $dpRun.StdOut
+            $dpErr  = $dpRun.StdErr
+            $dpCode = $dpRun.ExitCode
+            if ($dpCode -eq 0) { $dpCleanComplete = $true }
 
             if ($dpCode -ne 0) {
                 $warnCount++
                 $dpTail = ((($dpOut + "`n" + $dpErr) -split "\r?\n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }) | Select-Object -Last 3) -join " | "
-                Write-Log "  diskpart exited with code $dpCode on '$($d.Name)' ($dpTail)." "WARNING"
-                Write-Host "    Warning: diskpart exited with code $dpCode on '$($d.Name)'." -ForegroundColor Yellow
+                Write-Log "  diskpart exited with code $dpCode on '$($distroInfo.Name)' ($dpTail)." "WARNING"
+                Write-Host "    Warning: diskpart exited with code $dpCode on '$($distroInfo.Name)'." -ForegroundColor Yellow
                 continue
             }
 
             $afterBytes = $beforeBytes
-            try { $afterBytes = [int64](Get-Item -LiteralPath $vhdxPath -Force -ErrorAction Stop).Length } catch {}
+            $afterItem = Get-Item -LiteralPath $vhdxPath -Force -ErrorAction SilentlyContinue
+            if ($afterItem) { $afterBytes = [int64]$afterItem.Length }
             $savedBytes = [Math]::Max([int64]0, ($beforeBytes - $afterBytes))
             $totalReclaimed += $savedBytes
             $compactedCount++
@@ -7643,8 +7778,8 @@ Invoke-MaintenanceTask -TaskName "WSL2 Virtual Disk Compaction" -EstTime "15 Sec
             $beforeStr = Format-ByteSize -Bytes $beforeBytes
             $afterStr  = Format-ByteSize -Bytes $afterBytes
             $savedStr  = Format-ByteSize -Bytes $savedBytes
-            Write-Log "  Compacted '$($d.Name)': $beforeStr -> $afterStr (reclaimed $savedStr)." "SUCCESS"
-            Write-Host "    '$($d.Name)': $beforeStr -> $afterStr (reclaimed $savedStr)." -ForegroundColor Green
+            Write-Log "  Compacted '$($distroInfo.Name)': $beforeStr -> $afterStr (reclaimed $savedStr)." "SUCCESS"
+            Write-Host "    '$($distroInfo.Name)': $beforeStr -> $afterStr (reclaimed $savedStr)." -ForegroundColor Green
         } finally {
             # Always attempt readonly VHDX detach if diskpart was interrupted (Ctrl+C, timeout, or non-zero exit)
             if ($dpStarted -and (-not $dpCleanComplete)) {
@@ -7652,9 +7787,14 @@ Invoke-MaintenanceTask -TaskName "WSL2 Virtual Disk Compaction" -EstTime "15 Sec
                     $detachScript = Join-Path -Path $env:TEMP -ChildPath ("windetox_diskpart_detach_" + [guid]::NewGuid().ToString("N") + ".txt")
                     [System.IO.File]::WriteAllText($detachScript, (Build-DiskpartCompactScript -VhdxPath $vhdxPath -DetachOnly), [System.Text.Encoding]::ASCII)
                     $detProc = Start-Process -FilePath $diskpartExe -ArgumentList "/s `"$detachScript`"" -PassThru -NoNewWindow
-                    if (-not $detProc.WaitForExit(20000)) { try { $detProc.Kill() } catch {} }
-                    try { $detProc.Dispose() } catch {}
-                } catch {}
+                    try {
+                        $null = $detProc.WaitForExit(20000)
+                    } finally {
+                        Close-ManagedProcess -Process $detProc
+                    }
+                } catch {
+                    # Best-effort readonly VHDX detach after interrupted diskpart run.
+                }
             }
             if ($tempDpScript -and (Test-Path -LiteralPath $tempDpScript)) {
                 Remove-Item -LiteralPath $tempDpScript -Force -ErrorAction SilentlyContinue
@@ -7679,17 +7819,17 @@ Invoke-MaintenanceTask -TaskName "WSL2 Virtual Disk Compaction" -EstTime "15 Sec
 if ($Plan.SsdRetrim) {
 Invoke-MaintenanceTask -TaskName "SSD Re-TRIM Optimization" -EstTime "5-15 Seconds" -Action {
     $allInternal = @(Get-InternalFixedVolumes)
-    $eligible = @()
-    $skippedHdds = @()
+    $eligible    = New-Object System.Collections.Generic.List[object]
+    $skippedHdds = New-Object System.Collections.Generic.List[string]
 
-    foreach ($v in $allInternal) {
-        if ($v.FileSystemType -notin @("NTFS", "ReFS")) { continue }
-        if ($v.MediaType -eq "HDD" -and (-not $v.IsVirtualVhdx) -and ($v.ProvisioningType -ne "Thin")) {
-            $skippedHdds += "$($v.DriveLetter):"
+    foreach ($vol in $allInternal) {
+        if ($vol.FileSystemType -notin @("NTFS", "ReFS")) { continue }
+        if ($vol.MediaType -eq "HDD" -and (-not $vol.IsVirtualVhdx) -and ($vol.ProvisioningType -ne "Thin")) {
+            $skippedHdds.Add("$($vol.DriveLetter):")
             continue
         }
-        if ($v.MediaType -eq "SSD" -or $v.ProvisioningType -eq "Thin" -or $v.IsVirtualVhdx) {
-            $eligible += $v
+        if ($vol.MediaType -eq "SSD" -or $vol.ProvisioningType -eq "Thin" -or $vol.IsVirtualVhdx) {
+            $eligible.Add($vol)
         }
     }
 
@@ -7706,30 +7846,30 @@ Invoke-MaintenanceTask -TaskName "SSD Re-TRIM Optimization" -EstTime "5-15 Secon
 
     Write-Host "Running Re-TRIM across $($eligible.Count) internal SSD/thin VHDX drive(s)..." -ForegroundColor Cyan
     $trimmedCount = 0
-    $failedDrives = @()
+    $failedDrives = New-Object System.Collections.Generic.List[string]
 
-    foreach ($v in $eligible) {
-        $dl = $v.DriveLetter
-        $kindTag = if ($v.IsVirtualVhdx) { "Virtual/Thin VHDX" } else { "$($v.BusType) SSD" }
-        $volDesc = if ($v.Label) { "$($v.Label) | $kindTag" } else { $kindTag }
-        Write-Log "  Re-TRIMming ${dl}: ($volDesc)..." "INFO"
+    foreach ($vol in $eligible) {
+        $driveLetter = $vol.DriveLetter
+        $kindTag = if ($vol.IsVirtualVhdx) { "Virtual/Thin VHDX" } else { "$($vol.BusType) SSD" }
+        $volDesc = if ($vol.Label) { "$($vol.Label) | $kindTag" } else { $kindTag }
+        Write-Log "  Re-TRIMming ${driveLetter}: ($volDesc)..." "INFO"
 
         try {
-            Optimize-Volume -DriveLetter $dl -ReTrim -ErrorAction Stop
+            Optimize-Volume -DriveLetter $driveLetter -ReTrim -ErrorAction Stop
             $trimmedCount++
-            Write-Log "  Re-TRIM completed on ${dl}: via Optimize-Volume." "SUCCESS"
-            Write-Host "  - ${dl}: ($kindTag) Re-TRIM completed." -ForegroundColor Green
+            Write-Log "  Re-TRIM completed on ${driveLetter}: via Optimize-Volume." "SUCCESS"
+            Write-Host "  - ${driveLetter}: ($kindTag) Re-TRIM completed." -ForegroundColor Green
         } catch {
-            Write-Log "  Optimize-Volume -ReTrim failed on ${dl}: ($($_.Exception.Message)); trying defrag.exe ${dl}: /L fallback..." "WARNING"
-            $dfProc = Start-Process -FilePath "defrag.exe" -ArgumentList "${dl}: /L" -NoNewWindow -Wait -PassThru
+            Write-Log "  Optimize-Volume -ReTrim failed on ${driveLetter}: ($($_.Exception.Message)); trying defrag.exe ${driveLetter}: /L fallback..." "WARNING"
+            $dfProc = Start-Process -FilePath "defrag.exe" -ArgumentList "${driveLetter}: /L" -NoNewWindow -Wait -PassThru
             if ($dfProc.ExitCode -eq 0) {
                 $trimmedCount++
-                Write-Log "  Re-TRIM completed on ${dl}: via defrag.exe /L." "SUCCESS"
-                Write-Host "  - ${dl}: ($kindTag) Re-TRIM completed (defrag /L)." -ForegroundColor Green
+                Write-Log "  Re-TRIM completed on ${driveLetter}: via defrag.exe /L." "SUCCESS"
+                Write-Host "  - ${driveLetter}: ($kindTag) Re-TRIM completed (defrag /L)." -ForegroundColor Green
             } else {
-                $failedDrives += "${dl}:"
-                Write-Log "  Re-TRIM failed on ${dl}: (defrag.exe exit code $($dfProc.ExitCode))." "WARNING"
-                Write-Host "  - Warning: Re-TRIM failed on ${dl}: (code $($dfProc.ExitCode))." -ForegroundColor Yellow
+                $failedDrives.Add("${driveLetter}:")
+                Write-Log "  Re-TRIM failed on ${driveLetter}: (defrag.exe exit code $($dfProc.ExitCode))." "WARNING"
+                Write-Host "  - Warning: Re-TRIM failed on ${driveLetter}: (code $($dfProc.ExitCode))." -ForegroundColor Yellow
             }
         }
     }
@@ -7823,15 +7963,15 @@ Invoke-MaintenanceTask -TaskName "Physical Drive SMART Check" -EstTime "1-3 Seco
     }
 
     $warnDrives = 0
-    foreach ($pd in $report.PhysicalDrives) {
-        if ($pd.IsWarning) {
+    foreach ($driveEval in $report.PhysicalDrives) {
+        if ($driveEval.IsWarning) {
             $warnDrives++
-            Write-Log "  DRIVE WARNING: $($pd.Summary) -> $($pd.Issues -join '; ')" "WARNING"
-            Write-Host "  - WARNING: $($pd.Summary) -> $($pd.Issues -join '; ')" -ForegroundColor Yellow
+            Write-Log "  DRIVE WARNING: $($driveEval.Summary) -> $($driveEval.Issues -join '; ')" "WARNING"
+            Write-Host "  - WARNING: $($driveEval.Summary) -> $($driveEval.Issues -join '; ')" -ForegroundColor Yellow
             $Global:CurrentTaskStatus = "Warning"
         } else {
-            Write-Log "  $($pd.Summary)" "SUCCESS"
-            Write-Host "  - $($pd.Summary)" -ForegroundColor Green
+            Write-Log "  $($driveEval.Summary)" "SUCCESS"
+            Write-Host "  - $($driveEval.Summary)" -ForegroundColor Green
         }
     }
 
@@ -7885,7 +8025,7 @@ Invoke-MaintenanceTask -TaskName "Device Manager Error Check" -EstTime "1-3 Seco
         Write-Host "  - Pending restart: $($reb.Summary)" -ForegroundColor Yellow
     }
     if ($classified.NeedsReboot) {
-        $Global:RebootReasons += "Hardware device(s) in Device Manager require a restart ($($classified.RebootDevices.Count) device(s) with Code 14)"
+        $Global:RebootReasons.Add("Hardware device(s) in Device Manager require a restart ($($classified.RebootDevices.Count) device(s) with Code 14)")
     }
 
     foreach ($flt in $classified.FaultDevices) {
@@ -7951,42 +8091,42 @@ Invoke-MaintenanceTask -TaskName "Online NTFS Filesystem Scan" -EstTime "15-60 S
     $needsRepairStatuses = @("ScanErrorsFixedOnlineAlsoNeedSpotFix", "ScanErrorsFoundNeedSpotFix", "NeedOfflineScanAndFix", "ScanFoundLeaks")
 
     $issuesFound = 0
-    foreach ($v in $ntfsVolumes) {
-        $dl = $v.DriveLetter
-        $lblPart = if ($v.Label) { " ($($v.Label))" } else { "" }
-        Write-Log "  Scanning ${dl}:${lblPart} via Repair-Volume -Scan..." "INFO"
+    foreach ($ntfsVol in $ntfsVolumes) {
+        $driveLetter = $ntfsVol.DriveLetter
+        $lblPart = if ($ntfsVol.Label) { " ($($ntfsVol.Label))" } else { "" }
+        Write-Log "  Scanning ${driveLetter}:${lblPart} via Repair-Volume -Scan..." "INFO"
         try {
-            $statusObj = Repair-Volume -DriveLetter $dl -Scan -ErrorAction Stop
+            $statusObj = Repair-Volume -DriveLetter $driveLetter -Scan -ErrorAction Stop
             $statusStr = "$statusObj".Trim()
         } catch {
             $issuesFound++
-            Write-Log "  Repair-Volume -Scan failed on ${dl}: $($_.Exception.Message)" "WARNING"
-            Write-Host "  - Warning: Could not scan ${dl}: ($($_.Exception.Message))" -ForegroundColor Yellow
+            Write-Log "  Repair-Volume -Scan failed on ${driveLetter}: $($_.Exception.Message)" "WARNING"
+            Write-Host "  - Warning: Could not scan ${driveLetter}: ($($_.Exception.Message))" -ForegroundColor Yellow
             $Global:CurrentTaskStatus = "Warning"
             continue
         }
 
         if ($cleanStatuses -contains $statusStr) {
-            Write-Log "  ${dl}: NTFS scan clean ($statusStr)." "SUCCESS"
-            Write-Host "  - ${dl}: Healthy ($statusStr)." -ForegroundColor Green
+            Write-Log "  ${driveLetter}: NTFS scan clean ($statusStr)." "SUCCESS"
+            Write-Host "  - ${driveLetter}: Healthy ($statusStr)." -ForegroundColor Green
         } elseif ($fixedOnlineStatuses -contains $statusStr) {
-            Write-Log "  ${dl}: NTFS minor errors found and fixed online ($statusStr)." "SUCCESS"
-            Write-Host "  - ${dl}: Minor errors found and fixed online ($statusStr)." -ForegroundColor Green
+            Write-Log "  ${driveLetter}: NTFS minor errors found and fixed online ($statusStr)." "SUCCESS"
+            Write-Host "  - ${driveLetter}: Minor errors found and fixed online ($statusStr)." -ForegroundColor Green
         } elseif ($needsRepairStatuses -contains $statusStr) {
             $issuesFound++
-            $Global:NtfsRepairQueue += [PSCustomObject]@{
-                DriveLetter   = $dl
-                Label         = $v.Label
+            $Global:NtfsRepairQueue.Add([PSCustomObject]@{
+                DriveLetter   = $driveLetter
+                Label         = $ntfsVol.Label
                 Status        = $statusStr
-                IsSystemDrive = $v.IsSystemDrive
-            }
-            Write-Log "  ${dl}: NTFS corruption detected ($statusStr). Deferred to Phase 4 post-run repair menu." "WARNING"
-            Write-Host "  - Warning: ${dl}: requires SpotFix/offline repair ($statusStr). Repair will be offered after summary." -ForegroundColor Yellow
+                IsSystemDrive = $ntfsVol.IsSystemDrive
+            })
+            Write-Log "  ${driveLetter}: NTFS corruption detected ($statusStr). Deferred to Phase 4 post-run repair menu." "WARNING"
+            Write-Host "  - Warning: ${driveLetter}: requires SpotFix/offline repair ($statusStr). Repair will be offered after summary." -ForegroundColor Yellow
             $Global:CurrentTaskStatus = "Warning"
         } else {
             $issuesFound++
-            Write-Log "  ${dl}: NTFS scan returned status '$statusStr'." "WARNING"
-            Write-Host "  - Warning: ${dl}: returned '$statusStr'." -ForegroundColor Yellow
+            Write-Log "  ${driveLetter}: NTFS scan returned status '$statusStr'." "WARNING"
+            Write-Host "  - Warning: ${driveLetter}: returned '$statusStr'." -ForegroundColor Yellow
             $Global:CurrentTaskStatus = "Warning"
         }
     }
@@ -8000,7 +8140,7 @@ if ($Plan.DismCheck) {
 Invoke-MaintenanceTask -TaskName "DISM Image Check" -EstTime "5-15 Minutes" -Action {
     $srvReboot = Test-IsServicingRebootPending
     if ($srvReboot.Pending) {
-        $Global:RebootReasons += "Pending Windows servicing reboot must complete before DISM Image Check"
+        $Global:RebootReasons.Add("Pending Windows servicing reboot must complete before DISM Image Check")
         Write-Log "Deferred DISM Image Check because a Windows servicing reboot is pending ($($srvReboot.Summary)). Reboot first, then re-run." "WARNING"
         Write-Host " -> Deferred: A Windows servicing reboot is pending. Reboot first, then re-run DISM Image Check." -ForegroundColor Yellow
         $Global:CurrentTaskStatus = "Warning"
@@ -8018,7 +8158,6 @@ Invoke-MaintenanceTask -TaskName "DISM Image Check" -EstTime "5-15 Minutes" -Act
         while (-not $Scan.WaitForExit(1000)) {
             if ($scanSw.Elapsed.TotalMinutes -ge 45) {
                 $scanTimedOut = $true
-                try { $Scan.Kill() } catch {}
                 break
             }
         }
@@ -8027,8 +8166,7 @@ Invoke-MaintenanceTask -TaskName "DISM Image Check" -EstTime "5-15 Minutes" -Act
         }
     } finally {
         $scanSw.Stop()
-        try { if (-not $Scan.HasExited) { $Scan.Kill() } } catch {}
-        try { $Scan.Dispose() } catch {}
+        Close-ManagedProcess -Process $Scan
     }
     if ($scanTimedOut) {
         $Global:DismHealthState = "Unknown"
@@ -8138,19 +8276,19 @@ if ($Global:NtfsRepairQueue.Count -gt 0) {
     Write-Host "==========================================" -ForegroundColor Yellow
 
     foreach ($vol in $Global:NtfsRepairQueue) {
-        $dl = $vol.DriveLetter
+        $driveLetter = $vol.DriveLetter
         $labelSuffix = if ($vol.Label) { " ($($vol.Label))" } else { "" }
-        Write-Host "Volume ${dl}:${labelSuffix} reported NTFS state: $($vol.Status)" -ForegroundColor Yellow
+        Write-Host "Volume ${driveLetter}:${labelSuffix} reported NTFS state: $($vol.Status)" -ForegroundColor Yellow
 
         if ($vol.IsSystemDrive) {
             $ntfsOpts = @(
-                [PSCustomObject]@{ Key = "ScheduleSpotFix"; Label = "Schedule fast boot-time NTFS SpotFix on ${dl}: (chkdsk ${dl}: /spotfix)"; Description = "Runs a quick targeted NTFS repair during the next Windows startup." }
-                [PSCustomObject]@{ Key = "Skip";            Label = "Skip NTFS repair for ${dl}:";                                            Description = "Leave volume unchanged for now." }
+                [PSCustomObject]@{ Key = "ScheduleSpotFix"; Label = "Schedule fast boot-time NTFS SpotFix on ${driveLetter}: (chkdsk ${driveLetter}: /spotfix)"; Description = "Runs a quick targeted NTFS repair during the next Windows startup." }
+                [PSCustomObject]@{ Key = "Skip";            Label = "Skip NTFS repair for ${driveLetter}:";                                            Description = "Leave volume unchanged for now." }
             )
-            $ntfsChoice = Show-ChoiceMenu -Title "Repair system drive ${dl}: at next boot?" -Subtitle "System drive ${dl}: cannot dismount while Windows is running." -Options $ntfsOpts -InitialIndex 0
+            $ntfsChoice = Show-ChoiceMenu -Title "Repair system drive ${driveLetter}: at next boot?" -Subtitle "System drive ${driveLetter}: cannot dismount while Windows is running." -Options $ntfsOpts -InitialIndex 0
             if ($ntfsChoice -eq "ScheduleSpotFix") {
-                Invoke-MaintenanceTask -TaskName "Schedule NTFS SpotFix (${dl}:)" -EstTime "5 Seconds" -Action {
-                    Write-Log "User selected scheduling boot-time chkdsk ${dl}: /spotfix." "INFO"
+                Invoke-MaintenanceTask -TaskName "Schedule NTFS SpotFix (${driveLetter}:)" -EstTime "5 Seconds" -Action {
+                    Write-Log "User selected scheduling boot-time chkdsk ${driveLetter}: /spotfix." "INFO"
                     $yesChars = New-Object System.Collections.Generic.List[string]
                     $locYes = Get-LocalizedYesChar
                     $yesChars.Add($locYes) | Out-Null
@@ -8158,17 +8296,15 @@ if ($Global:NtfsRepairQueue.Count -gt 0) {
 
                     $scheduledOk = $false
                     $lastExit = -1
-                    foreach ($yc in $yesChars) {
-                        $chkProc = Start-Process -FilePath "cmd.exe" -ArgumentList "/c `"echo $yc|chkdsk.exe ${dl}: /spotfix`"" -NoNewWindow -Wait -PassThru
+                    foreach ($yesChar in $yesChars) {
+                        $chkProc = Start-Process -FilePath "cmd.exe" -ArgumentList "/c `"echo $yesChar|chkdsk.exe ${driveLetter}: /spotfix`"" -NoNewWindow -Wait -PassThru
                         $lastExit = [int]$chkProc.ExitCode
-                        Write-Log "chkdsk ${dl}: /spotfix (confirm='$yc') exited with code $lastExit." "INFO"
+                        Write-Log "chkdsk ${driveLetter}: /spotfix (confirm='$yesChar') exited with code $lastExit." "INFO"
 
                         # Verify whether Windows actually registered boot-time autochk or marked the volume dirty
-                        $bootExec = @()
-                        try {
-                            $bootExec = @((Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager" -Name "BootExecute" -ErrorAction Stop).BootExecute)
-                        } catch {}
-                        $hasBootEntry = (@($bootExec | Where-Object { $_ -match "(?i)autochk.*($dl`:|/spotfix)" }).Count -gt 0)
+                        $bootExecProp = Get-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager" -Name "BootExecute" -ErrorAction SilentlyContinue
+                        $bootExec = if ($bootExecProp) { @($bootExecProp.BootExecute) } else { @() }
+                        $hasBootEntry = (@($bootExec | Where-Object { $_ -match "(?i)autochk.*(${driveLetter}:|/spotfix)" }).Count -gt 0)
                         if ($hasBootEntry) {
                             $scheduledOk = $true
                             break
@@ -8176,34 +8312,34 @@ if ($Global:NtfsRepairQueue.Count -gt 0) {
                     }
 
                     if ($scheduledOk) {
-                        $Global:RebootReasons += "Scheduled boot-time NTFS SpotFix on ${dl}:"
-                        Write-Log "Verified BootExecute contains scheduled boot-time NTFS SpotFix for ${dl}:." "SUCCESS"
-                        Write-Host " -> Boot-time NTFS SpotFix scheduled for ${dl}: on next restart." -ForegroundColor Green
+                        $Global:RebootReasons.Add("Scheduled boot-time NTFS SpotFix on ${driveLetter}:")
+                        Write-Log "Verified BootExecute contains scheduled boot-time NTFS SpotFix for ${driveLetter}:." "SUCCESS"
+                        Write-Host " -> Boot-time NTFS SpotFix scheduled for ${driveLetter}: on next restart." -ForegroundColor Green
                     } else {
                         Write-Log "Could not confirm boot-time NTFS SpotFix scheduling in BootExecute (last exit code: $lastExit)." "WARNING"
                         Write-Host " -> Warning: Could not confirm boot-time SpotFix scheduling (localized prompt or locked state)." -ForegroundColor Yellow
-                        Write-Host "    Run 'chkdsk ${dl}: /spotfix' manually in an elevated terminal and confirm at the prompt." -ForegroundColor Yellow
+                        Write-Host "    Run 'chkdsk ${driveLetter}: /spotfix' manually in an elevated terminal and confirm at the prompt." -ForegroundColor Yellow
                         $Global:CurrentTaskStatus = "Warning"
                     }
                 }
             } else {
-                Write-Log "User skipped post-run NTFS SpotFix scheduling for ${dl}:." "INFO"
+                Write-Log "User skipped post-run NTFS SpotFix scheduling for ${driveLetter}:." "INFO"
             }
         } else {
             $ntfsOpts = @(
-                [PSCustomObject]@{ Key = "RunSpotFix"; Label = "Run NTFS SpotFix now on ${dl}: (Repair-Volume -SpotFix)"; Description = "Briefly dismounts ${dl}: to apply targeted NTFS repair right now." }
-                [PSCustomObject]@{ Key = "Skip";       Label = "Skip NTFS repair for ${dl}:";                             Description = "Leave volume unchanged for now." }
+                [PSCustomObject]@{ Key = "RunSpotFix"; Label = "Run NTFS SpotFix now on ${driveLetter}: (Repair-Volume -SpotFix)"; Description = "Briefly dismounts ${driveLetter}: to apply targeted NTFS repair right now." }
+                [PSCustomObject]@{ Key = "Skip";       Label = "Skip NTFS repair for ${driveLetter}:";                             Description = "Leave volume unchanged for now." }
             )
-            $ntfsChoice = Show-ChoiceMenu -Title "Repair NTFS errors on volume ${dl}:${labelSuffix} now?" -Options $ntfsOpts -InitialIndex 0
+            $ntfsChoice = Show-ChoiceMenu -Title "Repair NTFS errors on volume ${driveLetter}:${labelSuffix} now?" -Options $ntfsOpts -InitialIndex 0
             if ($ntfsChoice -eq "RunSpotFix") {
-                Invoke-MaintenanceTask -TaskName "NTFS SpotFix (${dl}:)" -EstTime "10-60 Seconds" -Action {
-                    Write-Log "User selected live Repair-Volume -DriveLetter $dl -SpotFix." "INFO"
-                    $fixResult = Repair-Volume -DriveLetter $dl -SpotFix -ErrorAction Stop
-                    Write-Log "Repair-Volume -SpotFix on ${dl}: returned '$fixResult'." "SUCCESS"
-                    Write-Host " -> NTFS SpotFix on ${dl}: finished ($fixResult)." -ForegroundColor Green
+                Invoke-MaintenanceTask -TaskName "NTFS SpotFix (${driveLetter}:)" -EstTime "10-60 Seconds" -Action {
+                    Write-Log "User selected live Repair-Volume -DriveLetter $driveLetter -SpotFix." "INFO"
+                    $fixResult = Repair-Volume -DriveLetter $driveLetter -SpotFix -ErrorAction Stop
+                    Write-Log "Repair-Volume -SpotFix on ${driveLetter}: returned '$fixResult'." "SUCCESS"
+                    Write-Host " -> NTFS SpotFix on ${driveLetter}: finished ($fixResult)." -ForegroundColor Green
                 }
             } else {
-                Write-Log "User skipped post-run NTFS SpotFix on ${dl}:." "INFO"
+                Write-Log "User skipped post-run NTFS SpotFix on ${driveLetter}:." "INFO"
             }
         }
     }
@@ -8235,7 +8371,7 @@ if ($Global:WmiRepoInconsistent) {
                 return
             }
 
-            $Global:RebootReasons += "WMI repository salvage was performed"
+            $Global:RebootReasons.Add("WMI repository salvage was performed")
             Write-Log "winmgmt.exe /salvagerepository exited with code $($salvRes.ExitCode) ($($salvRes.Output))." "INFO"
 
             $reVerify = Invoke-WinmgmtCommandWithTimeout -Arguments "/verifyrepository" -TimeoutSeconds 30 -HeartbeatLabel "winmgmt /verifyrepository"
@@ -8315,20 +8451,19 @@ if ($Global:DismHealthState -in @("Repairable", "NonRepairable")) {
                             $chosenIdx = $images[0].ImageIndex
                             $finalSourceSpec = "{0}:{1}:{2}" -f $resolved.ImageType, $resolved.FilePath, $chosenIdx
                         } elseif ($images.Count -gt 1) {
-                            $imgOpts = @()
                             $defaultIdx = 0
-                            for ($k = 0; $k -lt $images.Count; $k++) {
-                                $img = $images[$k]
+                            $imgOpts = @(for ($imgIndex = 0; $imgIndex -lt $images.Count; $imgIndex++) {
+                                $img = $images[$imgIndex]
                                 $sizeDesc = if ($img.ImageSize) { "Size: $($img.ImageSize)" } else { "" }
-                                $imgOpts += [PSCustomObject]@{
+                                if ($img.ImageName -match 'Pro$' -or $img.ImageName -match 'Windows 11 Pro') {
+                                    $defaultIdx = $imgIndex
+                                }
+                                [PSCustomObject]@{
                                     Key         = "$($img.ImageIndex)"
                                     Label       = "Index $($img.ImageIndex): $($img.ImageName)"
                                     Description = $sizeDesc
                                 }
-                                if ($img.ImageName -match 'Pro$' -or $img.ImageName -match 'Windows 11 Pro') {
-                                    $defaultIdx = $k
-                                }
-                            }
+                            })
                             $pickedIdx = Show-ChoiceMenu -Title "Select Windows Edition Index ($($resolved.FilePath))" -Options $imgOpts -InitialIndex $defaultIdx
                             if ($pickedIdx) {
                                 $finalSourceSpec = "{0}:{1}:{2}" -f $resolved.ImageType, $resolved.FilePath, $pickedIdx
@@ -8385,7 +8520,7 @@ if ($Global:DismHealthState -in @("Repairable", "NonRepairable")) {
     }
 
     if ($RepairRan) {
-        $Global:RebootReasons += "DISM image repair was performed"
+        $Global:RebootReasons.Add("DISM image repair was performed")
         try {
             $PostCheck = Get-DismHealthState
             $PostState = $PostCheck.State

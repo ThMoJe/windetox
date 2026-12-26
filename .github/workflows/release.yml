@@ -49,6 +49,11 @@ jobs:
                   $details = ($parseErrors | ForEach-Object { "Line $($_.Extent.StartLineNumber): $($_.Message)" }) -join "; "
                   throw "AST syntax validation failed in $psFile ($($parseErrors.Count) error(s)): $details"
               }
+              $lineContinuations = @($tokens | Where-Object { $_.Kind -eq [System.Management.Automation.Language.TokenKind]::LineContinuation })
+              if ($lineContinuations.Count -gt 0) {
+                  $lcLines = ($lineContinuations | ForEach-Object { $_.Extent.StartLineNumber }) -join ", "
+                  throw "Disallowed backtick line continuation(s) found in $psFile (line(s): $lcLines)"
+              }
           }
           Write-Host "AST syntax validation passed for windetox.ps1 and get.ps1 (0 errors)." -ForegroundColor Green
 
@@ -148,16 +153,20 @@ jobs:
           $getPath  = "${{ steps.pkg.outputs.get_path }}"
           $sumsPath = "${{ steps.pkg.outputs.sums_path }}"
 
-          gh release create $tag `
-            $zipPath `
-            $ps1Path `
-            $getPath `
-            $sumsPath `
-            --repo $env:GITHUB_REPOSITORY `
-            --target $env:GITHUB_SHA `
-            --title "WinDetox $tag" `
-            --generate-notes `
-            --latest
+          $ghReleaseArgs = @(
+            $tag,
+            $zipPath,
+            $ps1Path,
+            $getPath,
+            $sumsPath,
+            "--repo", $env:GITHUB_REPOSITORY,
+            "--target", $env:GITHUB_SHA,
+            "--title", "WinDetox $tag",
+            "--generate-notes",
+            "--latest"
+          )
+          gh release create @ghReleaseArgs
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed (exit code $LASTEXITCODE)" }
 
   pages:
     name: Deploy One-Line Launcher to GitHub Pages

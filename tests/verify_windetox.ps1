@@ -35,8 +35,11 @@ $requiredFunctions = @(
     "Enter-SingleInstanceLock",
     "Exit-SingleInstanceLock",
     "Write-Log",
+    "Close-ManagedProcess",
+    "Invoke-BoundedProcess",
     "Get-WingetUpgradeSnapshot",
     "Invoke-WingetSourceRefresh",
+    "New-WingetUserRunnerScript",
     "Read-IncrementalLogLines",
     "Get-InteractiveDesktopUser",
     "Invoke-WingetDirect",
@@ -44,6 +47,7 @@ $requiredFunctions = @(
     "New-MaintenanceMenuRows",
     "Get-VisibleMaintenanceMenuRows",
     "Get-MaintenanceRowCollapsedSuffix",
+    "Get-MaintenanceMenuViewport",
     "Get-VolumeCachePlan",
     "Get-SystemDriveFreeBytes",
     "Format-ByteSize",
@@ -137,7 +141,32 @@ $liveByKey["WingetUpdates"].Expanded = $true
 $liveByKey["DiskCleanup"].Expanded = $true
 $allExpandedVisible = @(Get-VisibleMaintenanceMenuRows -Rows $liveRows)
 Assert-True ($allExpandedVisible.Count -eq 31) "Expanding all collapsible groups and parent tasks reveals all 31 rows"
-Assert-True ($menuFn -match 'LeftArrow' -and $menuFn -match 'RightArrow' -and $menuFn -match '\$anchorOffset' -and $menuFn -match 'SetCursorPosition\(0,\s*\$anchorRow\)') "Show-MaintenanceMenu wires Left/Right fold navigation, ghost-line clearing, and viewport cursor-anchoring"
+Assert-True ($menuFn -match 'LeftArrow' -and $menuFn -match 'RightArrow' -and $menuFn -match 'PageUp' -and $menuFn -match 'PageDown' -and $menuFn -match 'Get-MaintenanceMenuViewport' -and $menuFn -match '\$anchorOffset' -and $menuFn -match 'SetCursorPosition\(0,\s*\$anchorRow\)') "Show-MaintenanceMenu wires Left/Right fold navigation, PageUp/PageDown scrollable viewport, ghost-line clearing, and cursor-anchoring"
+
+# 3B. Verify Get-MaintenanceMenuViewport windowed scrolling math for short, normal, and ultra-tiny terminals
+$vpFit = Get-MaintenanceMenuViewport -TotalRows 22 -SelectedIndex 5 -ScrollOffset 0 -MaxBodyLines 25
+Assert-True ($vpFit.StartIndex -eq 0 -and $vpFit.VisibleCount -eq 22 -and (-not $vpFit.ShowTopIndicator) -and (-not $vpFit.ShowBottomIndicator) -and $vpFit.RenderedBodyLines -eq 22) "Viewport renders all rows with zero indicators when terminal fits full menu"
+
+$vpTop = Get-MaintenanceMenuViewport -TotalRows 22 -SelectedIndex 0 -ScrollOffset 0 -MaxBodyLines 15
+Assert-True ($vpTop.StartIndex -eq 0 -and $vpTop.VisibleCount -eq 14 -and (-not $vpTop.ShowTopIndicator) -and $vpTop.ShowBottomIndicator -and $vpTop.BelowCount -eq 8 -and $vpTop.RenderedBodyLines -eq 15) "Viewport at top of short window reserves 1 bottom indicator line and stays within MaxBodyLines"
+
+$vpMid = Get-MaintenanceMenuViewport -TotalRows 22 -SelectedIndex 14 -ScrollOffset 0 -MaxBodyLines 15
+Assert-True ($vpMid.StartIndex -eq 2 -and $vpMid.VisibleCount -eq 13 -and $vpMid.ShowTopIndicator -and $vpMid.ShowBottomIndicator -and $vpMid.AboveCount -eq 2 -and $vpMid.BelowCount -eq 7 -and $vpMid.RenderedBodyLines -eq 15) "Viewport scrolling mid-list shows both top and bottom indicators and keeps SelectedIndex visible"
+
+$vpBot = Get-MaintenanceMenuViewport -TotalRows 22 -SelectedIndex 21 -ScrollOffset 2 -MaxBodyLines 15
+Assert-True ($vpBot.StartIndex -eq 8 -and $vpBot.VisibleCount -eq 14 -and $vpBot.ShowTopIndicator -and (-not $vpBot.ShowBottomIndicator) -and $vpBot.AboveCount -eq 8 -and $vpBot.BelowCount -eq 0 -and $vpBot.RenderedBodyLines -eq 15) "Viewport at bottom drops bottom indicator and fills MaxBodyLines"
+
+$vpWrapTop = Get-MaintenanceMenuViewport -TotalRows 22 -SelectedIndex 0 -ScrollOffset 8 -MaxBodyLines 15
+Assert-True ($vpWrapTop.StartIndex -eq 0 -and (-not $vpWrapTop.ShowTopIndicator) -and $vpWrapTop.ShowBottomIndicator -and $vpWrapTop.RenderedBodyLines -eq 15) "Viewport wraps cleanly back to top from bottom"
+
+$vpCollapse = Get-MaintenanceMenuViewport -TotalRows 18 -SelectedIndex 17 -ScrollOffset 10 -MaxBodyLines 15
+Assert-True ($vpCollapse.StartIndex -eq 4 -and $vpCollapse.VisibleCount -eq 14 -and $vpCollapse.ShowTopIndicator -and (-not $vpCollapse.ShowBottomIndicator) -and $vpCollapse.RenderedBodyLines -eq 15) "Viewport pulls ScrollOffset up to avoid empty gap when collapsing rows near bottom"
+
+$vpTiny3 = Get-MaintenanceMenuViewport -TotalRows 22 -SelectedIndex 5 -ScrollOffset 5 -MaxBodyLines 3
+Assert-True ($vpTiny3.StartIndex -eq 5 -and $vpTiny3.VisibleCount -eq 1 -and $vpTiny3.ShowTopIndicator -and $vpTiny3.ShowBottomIndicator -and $vpTiny3.RenderedBodyLines -eq 3) "Viewport handles 3-line body with both indicators and 1 visible row"
+
+$vpTiny2 = Get-MaintenanceMenuViewport -TotalRows 22 -SelectedIndex 10 -ScrollOffset 0 -MaxBodyLines 2
+Assert-True ($vpTiny2.StartIndex -eq 9 -and $vpTiny2.VisibleCount -eq 2 -and (-not $vpTiny2.ShowTopIndicator) -and (-not $vpTiny2.ShowBottomIndicator) -and $vpTiny2.RenderedBodyLines -eq 2) "Viewport handles ultra-tiny 2-line body without overflow"
 
 $taskCallAsts = @($ast.FindAll({
     param($n)
@@ -150,7 +179,7 @@ foreach ($cmdAst in $taskCallAsts) {
     for ($idx = 0; $idx -lt ($elems.Count - 1); $idx++) {
         if ($elems[$idx].Extent.Text -eq "-TaskName") {
             $valText = $elems[$idx + 1].Extent.Text.Trim('"', "'")
-            $simText = ($valText -replace '\$\{?dl\}?:', 'C:')
+            $simText = ($valText -replace '\$\{?(dl|driveLetter)\}?:', 'C:')
             if ($simText -notmatch '^\$' -and $simText.Length -gt 32) {
                 $overlongTaskNames += "$simText ($($simText.Length))"
             }
@@ -179,7 +208,8 @@ $Global:RebootReasons = @()
 
 # 6. Verify 0s WSL pre-check
 $wslFnText = ($fnDefs | Where-Object { $_.Name -eq "Get-WslVersionState" } | Select-Object -First 1).Extent.Text
-Assert-True ($wslFnText -match 'Lxss' -and $wslFnText -match 'StandardInput\.Close') "Get-WslVersionState includes Lxss pre-check and closes StandardInput"
+$boundedFnText = ($fnDefs | Where-Object { $_.Name -eq "Invoke-BoundedProcess" } | Select-Object -First 1).Extent.Text
+Assert-True ($wslFnText -match 'Lxss' -and $wslFnText -match 'CloseStandardInput\s*=\s*\$true' -and $boundedFnText -match 'StandardInput\.Close') "Get-WslVersionState includes Lxss pre-check and closes StandardInput via Invoke-BoundedProcess"
 
 # 7. Verify Get-WuDownloadCacheCleanupPolicy & Invoke-SafeFolderSweep (24h cutoff, protected files, locked files, NTFS junctions)
 $cutoff = (Get-Date).AddHours(-24)
@@ -427,13 +457,15 @@ try {
         [PSCustomObject]@{ ProfilePath = $profAlice.ToUpperInvariant(); ProfileName = "ALICE"; IsActiveUser = $true },
         [PSCustomObject]@{ ProfilePath = $profEntra; ProfileName = "EntraBob"; IsActiveUser = $false }
     )
-    $builtTargets = @(Build-MultiProfileTempSweepTargets `
-        -Profiles $mockProfs `
-        -CurrentEnvTemp (Join-Path $profAlice "AppData\Local\Temp") `
-        -CurrentLocalAppData (Join-Path $profAlice "AppData\Local") `
-        -SystemRootPath "C:\Windows" `
-        -ProgramDataPath "C:\ProgramData" `
-        -Cutoff24h $cutoff)
+    $sweepTargetParams = @{
+        Profiles            = $mockProfs
+        CurrentEnvTemp      = Join-Path $profAlice "AppData\Local\Temp"
+        CurrentLocalAppData = Join-Path $profAlice "AppData\Local"
+        SystemRootPath      = "C:\Windows"
+        ProgramDataPath     = "C:\ProgramData"
+        Cutoff24h           = $cutoff
+    }
+    $builtTargets = @(Build-MultiProfileTempSweepTargets @sweepTargetParams)
     $aliceWg = $builtTargets | Where-Object { $_.Path -ieq (Join-Path $profAlice "AppData\Local\Temp\WinGet") }
     $bobWg   = $builtTargets | Where-Object { $_.Path -ieq (Join-Path $profEntra "AppData\Local\Temp\WinGet") }
     $aliceTmpMatches = @($builtTargets | Where-Object { $_.Path -ieq (Join-Path $profAlice "AppData\Local\Temp") })
@@ -776,6 +808,60 @@ $rawWorkflow = [System.IO.File]::ReadAllText($workflowPath)
 Assert-True ($rawWorkflow -match 'yyyy\.MM\.dd' -and $rawWorkflow -match 'windetox\.zip' -and $rawWorkflow -match 'gh release create') "release.yml builds CalVer (vYYYY.MM.DD) windetox.zip GitHub Release"
 Assert-True ($rawWorkflow -match 'get\.ps1' -and $rawWorkflow -match 'windetox\.thmoje\.com' -and $rawWorkflow -match 'deploy-pages') "release.yml publishes get.ps1/windetox.ps1 assets and deploys windetox.thmoje.com GitHub Pages"
 Assert-True ($rawWorkflow -match 'ScriptVersion' -and $rawWorkflow -match 'Stamped release windetox\.ps1') "release.yml stamps CalVer tag into release windetox.ps1 before packaging and hashing"
+Assert-True ($rawWorkflow -notmatch '(?m)`\s*$') "Zero trailing backtick line continuations in .github\workflows\release.yml"
+
+foreach ($psCheckFile in @("windetox.ps1", "get.ps1", "tests\verify_windetox.ps1")) {
+    $psCheckFull = Join-Path $repoRoot $psCheckFile
+    $chkTokens = $null
+    $chkErrors = $null
+    $null = [System.Management.Automation.Language.Parser]::ParseFile($psCheckFull, [ref]$chkTokens, [ref]$chkErrors)
+    $lcTokens = @($chkTokens | Where-Object { $_.Kind -eq [System.Management.Automation.Language.TokenKind]::LineContinuation })
+    Assert-True ($lcTokens.Count -eq 0) "Zero backtick line continuations in $psCheckFile (found: $($lcTokens.Count))"
+}
+
+# PowerShell code-quality invariants & helper unit tests (BL-26)
+$helpContent = $ast.GetHelpContent()
+Assert-True (
+    ($null -ne $helpContent) -and
+    ($helpContent.Parameters.ContainsKey("SKIPBOOTSTRAP")) -and
+    ($helpContent.Parameters.ContainsKey("SKIPPWSHHANDOFF")) -and
+    ($helpContent.Parameters.ContainsKey("LOGFILEPATH")) -and
+    ($helpContent.Parameters.ContainsKey("SIMULATEMISSINGPREREQS")) -and
+    ($rawScript -match '\[CmdletBinding\(\)\]')
+) "Top-level comment-based help documents all script parameters with [CmdletBinding()]"
+
+$runnerFnAst = $fnDefs | Where-Object { $_.Name -eq "New-WingetUserRunnerScript" } | Select-Object -First 1
+Assert-True (
+    ($null -ne $runnerFnAst) -and
+    ($runnerFnAst.Extent.Text -match "@'\r?\n") -and
+    ($runnerFnAst.Extent.Text -notmatch '`\$')
+) "New-WingetUserRunnerScript uses literal single-quoted here-string with zero escaped backtick variables"
+
+$genRunner = New-WingetUserRunnerScript -WingetPath "C:\O'Brien\winget.exe" -WingetArgs 'upgrade --all --scope $user' -OutLogPath "C:\Temp\out.txt" -ExitCodePath "C:\Temp\exit.txt"
+$genTokens = $null
+$genErrors = $null
+$null = [System.Management.Automation.Language.Parser]::ParseInput($genRunner, [ref]$genTokens, [ref]$genErrors)
+Assert-True (
+    ($genErrors.Count -eq 0) -and
+    ($genRunner -match "C:\\O''Brien\\winget\.exe") -and
+    ($genRunner -match 'upgrade --all --scope \$user')
+) "New-WingetUserRunnerScript generates valid AST and preserves single quotes and dollar signs literally"
+
+$bpOk = Invoke-BoundedProcess -FilePath "cmd.exe" -Arguments "/c echo WinDetoxBoundedOK" -TimeoutSeconds 10 -PollIntervalMs 100
+Assert-True ((-not $bpOk.TimedOut) -and ($bpOk.ExitCode -eq 0) -and ($bpOk.StdOut.Trim() -eq "WinDetoxBoundedOK")) "Invoke-BoundedProcess captures stdout and exit code cleanly"
+
+$bpTo = Invoke-BoundedProcess -FilePath "cmd.exe" -Arguments "/c ping -n 10 127.0.0.1 >nul" -TimeoutSeconds 1 -PollIntervalMs 150
+Assert-True ($bpTo.TimedOut -and ($bpTo.ExitCode -eq -1)) "Invoke-BoundedProcess enforces timeout and terminates hung child process"
+
+$bareEmptyCatches = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CatchClauseAst] }, $true) | Where-Object { $_.Body.Statements.Count -eq 0 -and $_.Body.Extent.Text -match '^\{\s*\}$' })
+Assert-True ($bareEmptyCatches.Count -eq 0) "Zero bare uncommented empty catch {} blocks in windetox.ps1 (found: $($bareEmptyCatches.Count))"
+
+$allowedNumericPlusEq = @("nextBeat", "nextBeatSec", "nextHeartbeatSec", "deletedBytes", "addedComponents", "verifiedComponents", "totalFilesDeleted", "totalBytesDeleted", "totalLockedSkipped", "totalReparseSkipped", "totalReclaimed")
+$nonNumericPlusEq = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Operator -eq 'PlusEquals' }, $true) | Where-Object {
+    $varName = $_.Left.Extent.Text.TrimStart('$')
+    $allowedNumericPlusEq -notcontains $varName
+})
+Assert-True ($nonNumericPlusEq.Count -eq 0) "Zero array += reallocations in windetox.ps1 (found: $($nonNumericPlusEq.Count))"
 
 $retiredToken = ('wu' + 'mshow')
 foreach ($checkFile in @("windetox.ps1", "get.ps1", "README.md", "LICENSE", ".gitignore", ".github\workflows\release.yml", "tests\verify_windetox.ps1", "AGENTS.md", "Backlog.md")) {
