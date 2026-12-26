@@ -95,7 +95,13 @@ $requiredFunctions = @(
     "Classify-PnpDeviceErrors",
     "Evaluate-WinmgmtVerifyResult",
     "Invoke-WinmgmtCommandWithTimeout",
-    "Test-WmiRepositoryAndCoreServices"
+    "Test-WmiRepositoryAndCoreServices",
+    "Enable-WindowsContinuousInnovation",
+    "Resume-WindowsUpdatesIfPaused",
+    "Get-UsoInteractiveUpdateEvents",
+    "Invoke-UsoInteractiveUpdatePass",
+    "Test-IsWinSxsComponentError",
+    "Resolve-WindowsUpdatePostUsoOutcome"
 )
 foreach ($fnName in $requiredFunctions) {
     $def = $fnDefs | Where-Object { $_.Name -eq $fnName } | Select-Object -First 1
@@ -105,11 +111,11 @@ foreach ($fnName in $requiredFunctions) {
     }
 }
 
-# 3. Verify 4-group collapsible Show-MaintenanceMenu defaults (22 visible rows at startup, 31 total), viewport cursor-anchoring, and Summary TaskName lengths
+# 3. Verify 4-group collapsible Show-MaintenanceMenu defaults (22 visible rows at startup, 32 total), viewport cursor-anchoring, and Summary TaskName lengths
 $menuFn     = ($fnDefs | Where-Object { $_.Name -eq "Show-MaintenanceMenu" } | Select-Object -First 1).Extent.Text
 $menuRowsFn = ($fnDefs | Where-Object { $_.Name -eq "New-MaintenanceMenuRows" } | Select-Object -First 1).Extent.Text
 $expectedCheckedKeys = @(
-    "Updates", "SystemRestorePoint", "TimeSyncUptime", "WindowsUpdate", "WuDrivers",
+    "Updates", "SystemRestorePoint", "TimeSyncUptime", "WindowsUpdate", "WuDrivers", "WuLatestPreview",
     "DefenderUpdates", "StoreUpdates", "OfficeUpdates", "WingetUpdates", "WingetMachine", "WingetUser",
     "DiskStorage", "DiskCleanup", "CleanRecycleBin", "CleanPreviousWindows",
     "TempCacheSweep", "SpoolerBitsCleanup", "SsdRetrim",
@@ -127,10 +133,10 @@ $liveRows = @(New-MaintenanceMenuRows)
 $liveByKey = @{}
 foreach ($lr in $liveRows) { $liveByKey[$lr.Key] = $lr }
 $initVisible = @(Get-VisibleMaintenanceMenuRows -Rows $liveRows)
-Assert-True ($liveRows.Count -eq 31 -and $initVisible.Count -eq 22) "Collapsible menu hides 5 sub-toggles and 4 Advanced tasks by default (22 visible rows out of 31)"
+Assert-True ($liveRows.Count -eq 32 -and $initVisible.Count -eq 22) "Collapsible menu hides 6 sub-toggles and 4 Advanced tasks by default (22 visible rows out of 32)"
 Assert-True ($liveByKey["Updates"].Expanded -and $liveByKey["DiskStorage"].Expanded -and $liveByKey["SystemHealth"].Expanded -and (-not $liveByKey["Advanced"].Expanded) -and (-not $liveByKey["WindowsUpdate"].Expanded) -and (-not $liveByKey["WingetUpdates"].Expanded) -and (-not $liveByKey["DiskCleanup"].Expanded)) "Default expanded state: 3 active groups expanded; sub-option tasks and GROUP: Advanced collapsed"
 Assert-True (
-    ((Get-MaintenanceRowCollapsedSuffix -Row $liveByKey["WindowsUpdate"] -AllRows $liveRows -ByKey $liveByKey) -eq " [+Drivers]") -and
+    ((Get-MaintenanceRowCollapsedSuffix -Row $liveByKey["WindowsUpdate"] -AllRows $liveRows -ByKey $liveByKey) -eq " [+Drivers, +Latest]") -and
     ((Get-MaintenanceRowCollapsedSuffix -Row $liveByKey["WingetUpdates"] -AllRows $liveRows -ByKey $liveByKey) -eq " [Machine, User]") -and
     ((Get-MaintenanceRowCollapsedSuffix -Row $liveByKey["DiskCleanup"]   -AllRows $liveRows -ByKey $liveByKey) -eq " [+Recycle Bin, +Windows.old]") -and
     ((Get-MaintenanceRowCollapsedSuffix -Row $liveByKey["Advanced"]      -AllRows $liveRows -ByKey $liveByKey) -eq " (0/4 selected)")
@@ -140,10 +146,75 @@ $liveByKey["WindowsUpdate"].Expanded = $true
 $liveByKey["WingetUpdates"].Expanded = $true
 $liveByKey["DiskCleanup"].Expanded = $true
 $allExpandedVisible = @(Get-VisibleMaintenanceMenuRows -Rows $liveRows)
-Assert-True ($allExpandedVisible.Count -eq 31) "Expanding all collapsible groups and parent tasks reveals all 31 rows"
-Assert-True ($menuFn -match 'LeftArrow' -and $menuFn -match 'RightArrow' -and $menuFn -match 'PageUp' -and $menuFn -match 'PageDown' -and $menuFn -match 'Get-MaintenanceMenuViewport' -and $menuFn -match '\$anchorOffset' -and $menuFn -match 'SetCursorPosition\(0,\s*\$anchorRow\)') "Show-MaintenanceMenu wires Left/Right fold navigation, PageUp/PageDown scrollable viewport, ghost-line clearing, and cursor-anchoring"
+Assert-True ($allExpandedVisible.Count -eq 32) "Expanding all collapsible groups and parent tasks reveals all 32 rows"
 
-# 3B. Verify Get-MaintenanceMenuViewport windowed scrolling math for short, normal, and ultra-tiny terminals
+# 3b. Verify Enable-WindowsContinuousInnovation against isolated HKCU test keys (normal enable + idempotent + GP block)
+$ciTestRoot = "HKCU:\Software\WinDetox_VerifyCI_$([Guid]::NewGuid().ToString('N').Substring(0,8))"
+$ciSettingsPath = Join-Path $ciTestRoot "UXSettings"
+$ciPolicyPath   = Join-Path $ciTestRoot "Policy"
+try {
+    $ciFirst = Enable-WindowsContinuousInnovation -RegistryPath $ciSettingsPath -PolicyPath $ciPolicyPath -SkipUsoRefresh
+    Assert-True ($ciFirst.Enabled -and $ciFirst.Changed -and (-not $ciFirst.PolicyBlocked)) "Enable-WindowsContinuousInnovation enables IsContinuousInnovationOptedIn=1 when unset"
+    $ciSecond = Enable-WindowsContinuousInnovation -RegistryPath $ciSettingsPath -PolicyPath $ciPolicyPath -SkipUsoRefresh
+    Assert-True ($ciSecond.Enabled -and (-not $ciSecond.Changed) -and (-not $ciSecond.PolicyBlocked)) "Enable-WindowsContinuousInnovation is idempotent when already enabled"
+    New-Item -Path $ciPolicyPath -Force | Out-Null
+    Set-ItemProperty -Path $ciPolicyPath -Name "AllowTemporaryEnterpriseFeatureControl" -Value 0 -Type DWord
+    $ciBlocked = Enable-WindowsContinuousInnovation -RegistryPath $ciSettingsPath -PolicyPath $ciPolicyPath -SkipUsoRefresh
+    Assert-True ((-not $ciBlocked.Enabled) -and $ciBlocked.PolicyBlocked) "Enable-WindowsContinuousInnovation respects AllowTemporaryEnterpriseFeatureControl=0 Group Policy"
+
+    # 3b2. Verify Get-UsoInteractiveUpdateEvents runs cleanly in both PS 5.1 and PS 7 (no Generic.List @() binder crash)
+    $usoEvTest = @(Get-UsoInteractiveUpdateEvents -Since (Get-Date).AddMinutes(-15))
+    Assert-True ($null -ne $usoEvTest) "Get-UsoInteractiveUpdateEvents returns cleanly without ArgumentException in $($PSVersionTable.PSEdition) $($PSVersionTable.PSVersion)"
+
+    # 3b3. Verify Test-IsWinSxsComponentError and Resolve-WindowsUpdatePostUsoOutcome (WUA ResultCode 4 -> USO recovery + cache guard)
+    Assert-True (
+        (Test-IsWinSxsComponentError -HResultHex "0x800736B3") -and
+        (Test-IsWinSxsComponentError -HResultHex "0x800f081f") -and
+        (-not (Test-IsWinSxsComponentError -HResultHex "0x80240016")) -and
+        (-not (Test-IsWinSxsComponentError -HResultHex ""))
+    ) "Test-IsWinSxsComponentError identifies WinSxS/CBS HResults (0x800736B3, 0x800F081F) accurately"
+    $outClean   = Resolve-WindowsUpdatePostUsoOutcome -WuaHardFailError "" -WuaInstalledCount 1 -WuaFailedCount 0 -UsoInstalledCount 0
+    $outPartial = Resolve-WindowsUpdatePostUsoOutcome -WuaHardFailError "Windows Update failed with Result Code 4 (0 succeeded, 1 failed)." -WuaInstalledCount 0 -WuaFailedCount 1 -UsoInstalledCount 1
+    $outFailed  = Resolve-WindowsUpdatePostUsoOutcome -WuaHardFailError "Windows Update failed with Result Code 4 (0 succeeded, 1 failed)." -WuaInstalledCount 0 -WuaFailedCount 1 -UsoInstalledCount 0
+    Assert-True (
+        ($outClean.Action   -eq "None") -and
+        ($outPartial.Action -eq "DowngradeToWarning") -and
+        ($outFailed.Action  -eq "ThrowFailed")
+    ) "Resolve-WindowsUpdatePostUsoOutcome downgrades to Warning when USO/WUA installed >= 1 update and throws Failed when 0 installed"
+
+    # 3c. Verify Resume-WindowsUpdatesIfPaused clears UX pause timestamps and UpdatePolicy pause flags
+    $wuUxPath  = Join-Path $ciTestRoot "PauseUX"
+    $wuPolPath = Join-Path $ciTestRoot "PauseUpdatePolicy"
+    New-Item -Path $wuUxPath -Force | Out-Null
+    New-Item -Path $wuPolPath -Force | Out-Null
+    $unpausedRes = Resume-WindowsUpdatesIfPaused -UxSettingsPath $wuUxPath -UpdatePolicyPath $wuPolPath -SkipUsoRefresh
+    Assert-True ((-not $unpausedRes.WasPaused) -and (-not $unpausedRes.Resumed)) "Resume-WindowsUpdatesIfPaused is a no-op when updates are not paused"
+    $futureIso = (Get-Date).ToUniversalTime().AddDays(3).ToString("yyyy-MM-ddTHH:mm:ssZ")
+    Set-ItemProperty -Path $wuUxPath -Name "PauseUpdatesExpiryTime" -Value $futureIso -Type String
+    Set-ItemProperty -Path $wuUxPath -Name "PauseUpdatesStartTime" -Value $futureIso -Type String
+    Set-ItemProperty -Path $wuUxPath -Name "PauseQualityUpdatesEndTime" -Value $futureIso -Type String
+    Set-ItemProperty -Path $wuPolPath -Name "PausedFeatureStatus" -Value 1 -Type DWord
+    Set-ItemProperty -Path $wuPolPath -Name "PausedQualityStatus" -Value 1 -Type DWord
+    $resumedRes = Resume-WindowsUpdatesIfPaused -UxSettingsPath $wuUxPath -UpdatePolicyPath $wuPolPath -SkipUsoRefresh
+    $uxAfter = Get-ItemProperty -Path $wuUxPath -ErrorAction SilentlyContinue
+    $polAfter = Get-ItemProperty -Path $wuPolPath -ErrorAction SilentlyContinue
+    Assert-True (
+        $resumedRes.WasPaused -and $resumedRes.Resumed -and
+        ($null -eq $uxAfter.PSObject.Properties["PauseUpdatesExpiryTime"]) -and
+        ($null -eq $uxAfter.PSObject.Properties["PauseUpdatesStartTime"]) -and
+        ($null -eq $uxAfter.PSObject.Properties["PauseQualityUpdatesEndTime"]) -and
+        ([int]$polAfter.PausedFeatureStatus -eq 0) -and
+        ([int]$polAfter.PausedQualityStatus -eq 0)
+    ) "Resume-WindowsUpdatesIfPaused clears UX pause keys and resets UpdatePolicy pause flags to 0"
+} finally {
+    if (Test-Path -LiteralPath $ciTestRoot) {
+        Remove-Item -LiteralPath $ciTestRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+Assert-True ($menuFn -match 'LeftArrow' -and $menuFn -match 'RightArrow' -and $menuFn -match 'PageUp' -and $menuFn -match 'PageDown' -and $menuFn -match 'Get-MaintenanceMenuViewport' -and $menuFn -match '\$anchorOffset' -and $menuFn -match 'SetCursorPosition\(0,\s*\$anchorRow\)') "Show-MaintenanceMenu wires Left/Right fold navigation, PageUp/PageDown scrollable viewport, ghost-line clearing, and cursor-anchoring"
+Assert-True ($menuFn -match 'BE PATIENT:' -and $menuFn -match 'RUN MULTIPLE TIMES:' -and $menuFn -match '(?:BE PATIENT:|RUN MULTIPLE TIMES:)[\s\S]*Select the updates and maintenance tasks to run now:') "Show-MaintenanceMenu renders BE PATIENT and RUN MULTIPLE TIMES notices directly under title"
+
+# 3d. Verify Get-MaintenanceMenuViewport windowed scrolling math for short, normal, and ultra-tiny terminals
 $vpFit = Get-MaintenanceMenuViewport -TotalRows 22 -SelectedIndex 5 -ScrollOffset 0 -MaxBodyLines 25
 Assert-True ($vpFit.StartIndex -eq 0 -and $vpFit.VisibleCount -eq 22 -and (-not $vpFit.ShowTopIndicator) -and (-not $vpFit.ShowBottomIndicator) -and $vpFit.RenderedBodyLines -eq 22) "Viewport renders all rows with zero indicators when terminal fits full menu"
 
@@ -457,6 +528,9 @@ try {
         [PSCustomObject]@{ ProfilePath = $profAlice.ToUpperInvariant(); ProfileName = "ALICE"; IsActiveUser = $true },
         [PSCustomObject]@{ ProfilePath = $profEntra; ProfileName = "EntraBob"; IsActiveUser = $false }
     )
+    $liveProfiles = @(Get-LocalUserProfileRoots)
+    Assert-True ($liveProfiles.Count -ge 1) "Get-LocalUserProfileRoots returns at least 1 profile cleanly in $($PSVersionTable.PSEdition) $($PSVersionTable.PSVersion)"
+
     $sweepTargetParams = @{
         Profiles            = $mockProfs
         CurrentEnvTemp      = Join-Path $profAlice "AppData\Local\Temp"
@@ -642,6 +716,7 @@ $simTokens = $null
 $simErrors = $null
 $null = [System.Management.Automation.Language.Parser]::ParseInput($simStamped, [ref]$simTokens, [ref]$simErrors)
 Assert-True (($simErrors.Count -eq 0) -and ($simStamped -match '(?m)^\$ScriptVersion\s*=\s*"v2026\.12\.14"\r?$')) "Simulated CalVer version stamp produces valid PowerShell AST with stamped version"
+Assert-True ($rawScript -match '\$ProgressPreference\s*=\s*"SilentlyContinue"') "Script suppresses native PowerShell progress bars globally so failed CIM cmdlets cannot corrupt terminal output"
 Assert-True ($rawScript -match 'Write-Host "WinDetox\$VersionBadge" -ForegroundColor Cyan -NoNewline' -and $rawScript -match ' - Update & Maintenance Script for Windows 11' -and $rawScript -notmatch '\$BannerBorder') "Startup header renders on a single compact line (keeping PowerShell runtime in window title only)"
 
 # 9b. Verify Items A-H wiring invariants in windetox.ps1
@@ -856,7 +931,7 @@ Assert-True ($bpTo.TimedOut -and ($bpTo.ExitCode -eq -1)) "Invoke-BoundedProcess
 $bareEmptyCatches = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CatchClauseAst] }, $true) | Where-Object { $_.Body.Statements.Count -eq 0 -and $_.Body.Extent.Text -match '^\{\s*\}$' })
 Assert-True ($bareEmptyCatches.Count -eq 0) "Zero bare uncommented empty catch {} blocks in windetox.ps1 (found: $($bareEmptyCatches.Count))"
 
-$allowedNumericPlusEq = @("nextBeat", "nextBeatSec", "nextHeartbeatSec", "deletedBytes", "addedComponents", "verifiedComponents", "totalFilesDeleted", "totalBytesDeleted", "totalLockedSkipped", "totalReparseSkipped", "totalReclaimed")
+$allowedNumericPlusEq = @("nextBeat", "nextBeatSec", "nextHeartbeatSec", "deletedBytes", "addedComponents", "verifiedComponents", "totalFilesDeleted", "totalBytesDeleted", "totalLockedSkipped", "totalReparseSkipped", "totalReclaimed", "script:usoFoundCount")
 $nonNumericPlusEq = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Operator -eq 'PlusEquals' }, $true) | Where-Object {
     $varName = $_.Left.Extent.Text.TrimStart('$')
     $allowedNumericPlusEq -notcontains $varName
