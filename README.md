@@ -16,7 +16,16 @@ Well, just run this script, reboot - repeat until everything is green. Then hand
 
 ## Quick Launch & Download
 
-### Quick Launch (One-Line PowerShell - Fastest)
+WinDetox can be audited and run locally from a standalone `.zip` archive (zero remote execution), or launched via a SHA-256-verifying one-liner for quick use on any Windows 11 PC or VM.
+
+### Option 1 - Standalone ZIP Download (Recommended for Auditing / Offline Use)
+
+* **[Download Latest WinDetox (`windetox.zip`)](https://github.com/ThMoJe/windetox/releases/latest/download/windetox.zip)** *(Always points to the newest automated release; contains `windetox.ps1`, `README.md`, and `LICENSE`)*
+* Verify file hashes against `SHA256SUMS.txt` or browse all versions on the **[Releases page](https://github.com/ThMoJe/windetox/releases/latest)**.
+
+> **Quick tip before extracting `windetox.zip`:** Right-click the downloaded `windetox.zip` -> **Properties** -> check **Unblock** at the bottom (if shown) -> **OK**, then extract it to a folder. Unblocking the `.zip` file once automatically unblocks `windetox.ps1` inside it.
+
+### Option 2 - Quick Launch (One-Line PowerShell - Fastest Across PCs/VMs)
 
 Right-click the Windows **Start** button -> click **Terminal (Admin)** or **PowerShell**, paste the command below, and press **Enter**:
 
@@ -24,18 +33,11 @@ Right-click the Windows **Start** button -> click **Terminal (Admin)** or **Powe
 irm "https://windetox.thmoje.com" | iex
 ```
 
-* **Auditable & verified:** `https://windetox.thmoje.com` serves a ~55-line plain-text bootstrapper ([`get.ps1`](get.ps1) - run `irm "https://windetox.thmoje.com"` without `| iex` to inspect it first). It downloads `windetox.ps1` and `SHA256SUMS.txt` from the latest CI-verified GitHub Release, **verifies the SHA-256 checksum** before running a single line, stages `windetox.ps1` in `%LOCALAPPDATA%\WinDetox\`, and saves run logs in that same folder.
+* **Auditable & fail-closed SHA-256 verification:** `https://windetox.thmoje.com` serves a ~55-line plain-text launcher ([`get.ps1`](get.ps1) - run `irm "https://windetox.thmoje.com"` without `| iex` to read it first). It downloads `windetox.ps1` and `SHA256SUMS.txt` over TLS 1.2 from the latest CI-built GitHub Release, **aborts if the SHA-256 hash does not match**, stages the verified copy in `%LOCALAPPDATA%\WinDetox\`, and writes run logs in that same folder.
 * **Direct GitHub fallback** (for networks that only allow `github.com`):
   ```powershell
   irm "https://github.com/ThMoJe/windetox/releases/latest/download/get.ps1" | iex
   ```
-
-### Standalone ZIP Download (Offline / Portable Copy)
-
-* **[Download Latest WinDetox (`windetox.zip`)](https://github.com/ThMoJe/windetox/releases/latest/download/windetox.zip)** *(Always points to the newest automated release)*
-* Or browse all versions and `SHA256SUMS.txt` checksums on the **[Releases page](https://github.com/ThMoJe/windetox/releases/latest)**.
-
-> **Quick tip before extracting `windetox.zip`:** Right-click the downloaded `windetox.zip` -> **Properties** -> check **Unblock** at the bottom (if shown) -> **OK**, then extract it to a folder. Unblocking the `.zip` file once automatically unblocks `windetox.ps1` inside it.
 
 ---
 
@@ -59,14 +61,14 @@ Each run writes a plain-text log file in the same folder as `windetox.ps1` (`%LO
 * **Permissions:** Administrator account (WinDetox requests elevation automatically via UAC)
 * **Shell:** Built-in Windows PowerShell 5.1 or PowerShell 7 (`pwsh`)
 
-**First-run bootstrap:**
-If WinGet (Microsoft App Installer) or PowerShell 7 is missing on a fresh Windows 11 installation, WinDetox detects the system architecture (x64 or ARM64), offers to download and install the official signed Microsoft packages from GitHub, and switches the active window in-place to PowerShell 7. You can also choose to skip and continue in built-in Windows PowerShell 5.1.
+**Optional first-run prerequisite bootstrap (opt-in only):**
+WinDetox never silently downloads or installs prerequisites. Only if WinGet (`Microsoft.DesktopAppInstaller`) or PowerShell 7 (`pwsh`) is missing on a fresh Windows 11 installation, WinDetox detects the system architecture (x64 or ARM64) and prompts for your confirmation before downloading the official signed Microsoft release packages directly from Microsoft's GitHub repositories (`microsoft/winget-cli` and `PowerShell/PowerShell`). If you decline - or if both are already installed - zero prerequisite installers are downloaded and WinDetox runs cleanly on built-in Windows PowerShell 5.1.
 
 ---
 
 ## 3. How to Run
 
-### Method A - One-Line PowerShell Launch (Recommended)
+### Method A - One-Line PowerShell Launch (Fastest)
 
 Open **Terminal** or **PowerShell** and run:
 
@@ -74,7 +76,7 @@ Open **Terminal** or **PowerShell** and run:
 irm "https://windetox.thmoje.com" | iex
 ```
 
-*(No `.zip` extraction, file unblocking, or execution-policy change required. WinDetox elevates via UAC and switches to PowerShell 7 automatically.)*
+*(No `.zip` extraction, file unblocking, or execution-policy change required. `get.ps1` verifies the SHA-256 hash against `SHA256SUMS.txt` before launching; WinDetox then elevates via UAC and switches to PowerShell 7 if installed.)*
 
 ### Method B - Right-click Local `windetox.ps1` in File Explorer
 
@@ -118,7 +120,7 @@ WinDetox asks all questions up front in an interactive terminal checklist (TUI),
 
 | Key | Action |
 | :--- | :--- |
-| `Up` / `Down` | Move highlight |
+| `Up` / `Down` | Move highlight (`PgUp`/`PgDn`/`Home`/`End` scroll on short terminals) |
 | `Right` / `Left` (`+` / `-`) | Expand or collapse sub-options and groups |
 | `Space` | Toggle the highlighted item or group (works while collapsed or expanded) |
 | `A` | Select **All** tasks across all four groups |
@@ -258,7 +260,7 @@ At the end of every run, WinDetox prints a summary table to the screen and appen
 | Status | Meaning |
 | :--- | :--- |
 | `Success` | Task completed normally with no unresolved issues. |
-| `Skipped` | Task did not apply (for example: Windows Updates are paused, Office or WSL is not installed, a service is disabled, or you pressed `[S]` to skip a slow pre-reboot SFC scan). |
+| `Skipped` | Task did not apply (for example: Windows Updates are disabled by Group Policy, Office or WSL is not installed, a service is disabled, or you pressed `[S]` to skip a slow pre-reboot SFC scan). |
 | `Warning` | Task completed partially or detected an item that needs attention (such as a pending reboot, a still-pending app upgrade, or component store corruption queued for the post-run repair menu). |
 | `Failed` | Task encountered an unexpected error; check the log file for the raw error message. |
 
