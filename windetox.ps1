@@ -3185,6 +3185,180 @@ function Parse-DismAnalyzeOutput {
     }
 }
 
+function Parse-WinSxsCbsCleanupLines {
+    param (
+        [string[]]$CbsLines
+    )
+
+    $packagesPruned    = $null
+    $packagesRemoved   = $null
+    $scavengeCompleted = $false
+    $maintCompleted    = $false
+
+    foreach ($line in @($CbsLines)) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+
+        if ($line -match 'Maint:\s+Deepclean:\s+packages pruned:\s+(\d+)') {
+            $val = [int]$Matches[1]
+            if ($null -eq $packagesPruned) { $packagesPruned = $val } else { $packagesPruned = $packagesPruned + $val }
+        } elseif ($line -match 'Maint:\s+Deepclean:\s+packages removed:\s+(\d+)') {
+            $val = [int]$Matches[1]
+            if ($null -eq $packagesRemoved) { $packagesRemoved = $val } else { $packagesRemoved = $packagesRemoved + $val }
+        } elseif ($line -match 'Scavenge:\s+Completed') {
+            $scavengeCompleted = $true
+        } elseif ($line -match 'Maint:\s+completed,') {
+            $maintCompleted = $true
+        }
+    }
+
+    $foundSummary = ($null -ne $packagesPruned) -or ($null -ne $packagesRemoved) -or $scavengeCompleted -or $maintCompleted
+    return [PSCustomObject]@{
+        FoundSummary      = $foundSummary
+        PackagesPruned    = $packagesPruned
+        PackagesRemoved   = $packagesRemoved
+        ScavengeCompleted = $scavengeCompleted
+        MaintCompleted    = $maintCompleted
+    }
+}
+
+function Get-WinSxsCbsCleanupOutcome {
+    param (
+        [Parameter(Mandatory = $true)]
+        [datetime]$StartTime,
+        [long]$StartOffset = -1,
+        [string]$CbsLogDir = ""
+    )
+
+    if ([string]::IsNullOrWhiteSpace($CbsLogDir)) {
+        $CbsLogDir = Join-Path -Path $env:SystemRoot -ChildPath "Logs\CBS"
+    }
+
+    $cutoff = $StartTime.AddSeconds(-2)
+    $candidates = New-Object 'System.Collections.Generic.List[object]'
+    $primaryLog = Join-Path -Path $CbsLogDir -ChildPath "CBS.log"
+    if (Test-Path -LiteralPath $primaryLog) {
+        $candidates.Add([PSCustomObject]@{ Path = $primaryLog; UseOffset = $true })
+    }
+
+    # Include the most recently modified rotated CbsPersist_*.log in case CBS.log rotated mid-cleanup
+    try {
+        $rotated = @(Get-ChildItem -LiteralPath $CbsLogDir -Filter "CbsPersist_*.log" -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.LastWriteTime -ge $StartTime.AddSeconds(-5) } |
+            Sort-Object -Property LastWriteTime -Descending |
+            Select-Object -First 2)
+        foreach ($rf in $rotated) {
+            $candidates.Add([PSCustomObject]@{ Path = $rf.FullName; UseOffset = $false })
+        }
+    } catch { <# Ignore rotated CBS log enumeration errors #> }
+
+    $maxTailBytes = [long](32 * 1024 * 1024)
+    foreach ($cand in $candidates) {
+        $matchedLines = New-Object 'System.Collections.Generic.List[string]'
+        try {
+            $fs = New-Object System.IO.FileStream($cand.Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+            try {
+                if ($cand.UseOffset -and $StartOffset -ge 0 -and $fs.Length -ge $StartOffset) {
+                    $seekPos = [Math]::Max($StartOffset, ($fs.Length - $maxTailBytes))
+                    if ($seekPos -gt 0) {
+                        $null = $fs.Seek($seekPos, [System.IO.SeekOrigin]::Begin)
+                    }
+                } elseif ($fs.Length -gt $maxTailBytes) {
+                    $null = $fs.Seek(-$maxTailBytes, [System.IO.SeekOrigin]::End)
+                }
+
+                $sr = New-Object System.IO.StreamReader($fs)
+                while ($null -ne ($ln = $sr.ReadLine())) {
+                    if (-not ($ln.Contains("Maint:") -or $ln.Contains("Scavenge:"))) { continue }
+                    if ($ln -match '^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})') {
+                        try {
+                            $ts = [datetime]::ParseExact($Matches[1], "yyyy-MM-dd HH:mm:ss", [System.Globalization.CultureInfo]::InvariantCulture)
+                            if ($ts -ge $cutoff) {
+                                $matchedLines.Add($ln)
+                            }
+                        } catch { <# Ignore malformed CBS timestamp line #> }
+                    }
+                }
+            } finally {
+                $fs.Dispose()
+            }
+        } catch { <# Ignore locked or unreadable CBS log file #> }
+
+        if ($matchedLines.Count -gt 0) {
+            $parsed = Parse-WinSxsCbsCleanupLines -CbsLines ($matchedLines.ToArray())
+            if ($parsed.FoundSummary) {
+                return $parsed
+            }
+        }
+    }
+
+    return (Parse-WinSxsCbsCleanupLines -CbsLines @())
+}
+
+function Format-WinSxsCleanupSummary {
+    param (
+        [int]$ExitCode = 0,
+        [string]$ReclaimedText = "Unavailable",
+        [Nullable[int64]]$FreeDeltaBytes = $null,
+        [object]$CbsSummary = $null,
+        [string]$SystemDriveLabel = ""
+    )
+
+    if ([string]::IsNullOrWhiteSpace($SystemDriveLabel)) {
+        $SystemDriveLabel = if ($env:SystemDrive) { $env:SystemDrive.TrimEnd('\') } else { "C:" }
+    }
+
+    $rebootSuffix = if ($ExitCode -eq 3010) { " (reboot required to finish reclaiming space)" } else { "" }
+
+    $cbsParts = New-Object 'System.Collections.Generic.List[string]'
+    $cleanedAnyPayload = $false
+    $hasCbs = ($null -ne $CbsSummary -and $CbsSummary.FoundSummary)
+    if ($hasCbs) {
+        if ($null -ne $CbsSummary.PackagesPruned) {
+            $cbsParts.Add(("{0} package(s) pruned" -f $CbsSummary.PackagesPruned))
+            if ($CbsSummary.PackagesPruned -gt 0) { $cleanedAnyPayload = $true }
+        }
+        if ($null -ne $CbsSummary.PackagesRemoved) {
+            $cbsParts.Add(("{0} superseded package(s) removed" -f $CbsSummary.PackagesRemoved))
+            if ($CbsSummary.PackagesRemoved -gt 0) { $cleanedAnyPayload = $true }
+        }
+        if ($CbsSummary.ScavengeCompleted) {
+            $cbsParts.Add("component store scavenged")
+        } elseif ($cbsParts.Count -eq 0 -and $CbsSummary.MaintCompleted) {
+            $cbsParts.Add("CBS maintenance pass completed")
+        }
+    }
+
+    $cbsDetail = if ($cbsParts.Count -gt 0) { ($cbsParts.ToArray() -join ", ") } else { "" }
+
+    if ($null -ne $FreeDeltaBytes -and $FreeDeltaBytes -gt 0) {
+        $spaceClause = "System drive space reclaimed: $ReclaimedText"
+    } elseif ($null -ne $FreeDeltaBytes -and $FreeDeltaBytes -le 0 -and $hasCbs) {
+        $zeroLabel = ("{0:N1} MB" -f 0)
+        if ($cleanedAnyPayload) {
+            $spaceClause = "Immediate $SystemDriveLabel free-space delta: $zeroLabel (CBS stages unlinked files for background/Disk Cleanup removal)"
+        } else {
+            $spaceClause = "Immediate $SystemDriveLabel free-space delta: $zeroLabel (no removable payload bytes freed this pass)"
+        }
+    } else {
+        $spaceClause = "System drive space reclaimed: $ReclaimedText"
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($cbsDetail)) {
+        $logMsg     = "WinSxS Component Store Cleanup completed (ExitCode: $ExitCode)${rebootSuffix}: $cbsDetail. $spaceClause."
+        $consoleMsg = "WinSxS cleanup finished${rebootSuffix}: $cbsDetail. $spaceClause."
+    } else {
+        $logMsg     = "WinSxS Component Store Cleanup completed (ExitCode: $ExitCode)${rebootSuffix}. $spaceClause."
+        $consoleMsg = "WinSxS cleanup finished${rebootSuffix}. $spaceClause."
+    }
+
+    return [PSCustomObject]@{
+        LogMessage     = $logMsg
+        ConsoleMessage = $consoleMsg
+        CbsDetail      = $cbsDetail
+        SpaceClause    = $spaceClause
+    }
+}
+
 function Get-WslVersionState {
     $wslExe = $null
     $cmd = Get-Command wsl.exe -ErrorAction SilentlyContinue
@@ -8022,9 +8196,10 @@ Invoke-MaintenanceTask -TaskName "WinSxS Component Store Cleanup" -EstTime "1-5 
 
     $info = Parse-DismAnalyzeOutput -OutputText $stdout
     $recLabel = if ($null -eq $info.CleanupRecommended) { "Unknown" } elseif ($info.CleanupRecommended) { "Yes" } else { "No" }
+    $reclaimPkgLabel = if ($null -ne $info.ReclaimablePackages) { "$($info.ReclaimablePackages)" } else { "Unknown" }
     Write-Log ("WinSxS Analysis: ActualSize={0} | Backups={1} | ReclaimablePackages={2} | CleanupRecommended={3}" -f
         $info.ActualSize, $info.BackupsSize, $info.ReclaimablePackages, $recLabel) "INFO"
-    Write-Host (" -> WinSxS Size: {0} (Backups: {1}, Cleanup Recommended: {2})" -f $info.ActualSize, $info.BackupsSize, $recLabel) -ForegroundColor Gray
+    Write-Host (" -> WinSxS Size: {0} (Backups: {1}, Reclaimable Packages: {2}, Cleanup Recommended: {3})" -f $info.ActualSize, $info.BackupsSize, $reclaimPkgLabel, $recLabel) -ForegroundColor Gray
 
     if ($info.CleanupRecommended -eq $false) {
         Write-Log "Component store is already clean; Windows does not recommend cleanup right now." "INFO"
@@ -8033,8 +8208,21 @@ Invoke-MaintenanceTask -TaskName "WinSxS Component Store Cleanup" -EstTime "1-5 
     }
 
     $freeBefore = Get-SystemDriveFreeBytes
+    $cbsStartTime = Get-Date
+    $cbsStartOffset = [long]-1
+    $cbsLogPath = Join-Path -Path $env:SystemRoot -ChildPath "Logs\CBS\CBS.log"
+    try {
+        if (Test-Path -LiteralPath $cbsLogPath) {
+            $cbsStartOffset = [long](Get-Item -LiteralPath $cbsLogPath -ErrorAction Stop).Length
+        }
+    } catch { <# Ignore CBS.log size probe failure #> }
+
     Write-Log "Running DISM /Online /Cleanup-Image /StartComponentCleanup..." "INFO"
-    Write-Host "Cleaning superseded WinSxS components (DISM /StartComponentCleanup)..." -ForegroundColor Cyan
+    if ($null -ne $info.ReclaimablePackages -and $info.ReclaimablePackages -gt 0) {
+        Write-Host " -> Cleanup recommended ($($info.ReclaimablePackages) reclaimable package(s)). Cleaning superseded WinSxS components (DISM /StartComponentCleanup)..." -ForegroundColor Cyan
+    } else {
+        Write-Host " -> Cleanup recommended. Cleaning superseded WinSxS components (DISM /StartComponentCleanup)..." -ForegroundColor Cyan
+    }
 
     $cleanProc = Start-Process -FilePath "dism.exe" -ArgumentList "/Online /Cleanup-Image /StartComponentCleanup /English" -PassThru -NoNewWindow
     $dismCleanSw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -8068,9 +8256,12 @@ Invoke-MaintenanceTask -TaskName "WinSxS Component Store Cleanup" -EstTime "1-5 
     }
 
     $freeAfter = Get-SystemDriveFreeBytes
+    $freeDeltaBytes = if ($null -ne $freeBefore -and $null -ne $freeAfter) { [int64]($freeAfter - $freeBefore) } else { $null }
     $reclaimed = Format-FreeSpaceDelta -BeforeBytes $freeBefore -AfterBytes $freeAfter
-    Write-Log "WinSxS Component Store Cleanup completed (ExitCode: $cleanExit). System drive space reclaimed: $reclaimed" "SUCCESS"
-    Write-Host " -> WinSxS cleanup finished. System drive space reclaimed: $reclaimed" -ForegroundColor Green
+    $cbsOutcome = Get-WinSxsCbsCleanupOutcome -StartTime $cbsStartTime -StartOffset $cbsStartOffset
+    $cleanupSummary = Format-WinSxsCleanupSummary -ExitCode $cleanExit -ReclaimedText $reclaimed -FreeDeltaBytes $freeDeltaBytes -CbsSummary $cbsOutcome
+    Write-Log $cleanupSummary.LogMessage "SUCCESS"
+    Write-Host (" -> {0}" -f $cleanupSummary.ConsoleMessage) -ForegroundColor Green
 }
 }
 

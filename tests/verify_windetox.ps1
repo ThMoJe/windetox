@@ -56,6 +56,9 @@ $requiredFunctions = @(
     "Invoke-SafeFolderSweep",
     "Get-WuDownloadCacheCleanupPolicy",
     "Parse-DismAnalyzeOutput",
+    "Parse-WinSxsCbsCleanupLines",
+    "Get-WinSxsCbsCleanupOutcome",
+    "Format-WinSxsCleanupSummary",
     "Get-WslVersionState",
     "Initialize-ConsoleNativeHelper",
     "Enable-UnattendedWakeLock",
@@ -345,6 +348,94 @@ try {
 } finally {
     Remove-Item -LiteralPath $mockCbs -Force -ErrorAction SilentlyContinue
 }
+
+# 8a. Verify WinSxS DISM analyze parser, CBS deep-clean/scavenge log parser (including rotation fallback), and completion summary formatter
+$dismAnalyzeSample = @"
+Deployment Image Servicing and Management tool
+Version: 10.0.26100.10068
+
+Windows Explorer Reported Size of Component Store : 6.89 GB
+Actual Size of Component Store : 6.83 GB
+    Shared with Windows : 4.52 GB
+    Backups and Disabled Features : 2.31 GB
+    Cache and Temporary Data : 86.10 KB
+
+Date of Last Cleanup : 2026-12-23 18:36:12
+Number of Reclaimable Packages : 2
+Component Store Cleanup Recommended : Yes
+"@
+$anParsed = Parse-DismAnalyzeOutput -OutputText $dismAnalyzeSample
+Assert-True (
+    ($anParsed.ActualSize -eq "6.83 GB") -and
+    ($anParsed.BackupsSize -eq "2.31 GB") -and
+    ($anParsed.ReclaimablePackages -eq 2) -and
+    ($anParsed.CleanupRecommended -eq $true)
+) "Parse-DismAnalyzeOutput parses size, backups, reclaimable packages, and cleanup recommendation accurately"
+
+$cbsWinSxsSample = @(
+    "2026-12-26 14:58:57, Info                  CBS    Maint: launch type: StartComponentCleanup",
+    "2026-12-26 14:59:41, Info                  CBS    Maint: Deepclean: packages pruned: 113",
+    "2026-12-26 14:59:41, Info                  CBS    Maint: Deepclean: packages removed: 1",
+    "2026-12-26 15:00:03, Info                  CBS    Scavenge: Completed, disposition: 0X1",
+    "2026-12-26 15:00:03, Info                  CBS    Maint: completed, interruptions: 0, (this pass: time: 66 seconds, used space change: 156664 KiB, hr: S_OK, source: N/A)"
+)
+$cbsParsed = Parse-WinSxsCbsCleanupLines -CbsLines $cbsWinSxsSample
+Assert-True (
+    $cbsParsed.FoundSummary -and
+    ($cbsParsed.PackagesPruned -eq 113) -and
+    ($cbsParsed.PackagesRemoved -eq 1) -and
+    $cbsParsed.ScavengeCompleted -and
+    $cbsParsed.MaintCompleted
+) "Parse-WinSxsCbsCleanupLines extracts pruned/removed package counts and scavenge completion from CBS lines"
+
+$sumZeroDelta = Format-WinSxsCleanupSummary -ExitCode 0 -ReclaimedText "0.0 MB (within normal background OS activity)" -FreeDeltaBytes 0 -CbsSummary $cbsParsed -SystemDriveLabel "C:"
+Assert-True (
+    ($sumZeroDelta.ConsoleMessage -match '113 package\(s\) pruned, 1 superseded package\(s\) removed, component store scavenged') -and
+    ($sumZeroDelta.ConsoleMessage -match 'CBS stages unlinked files for background/Disk Cleanup removal') -and
+    ($sumZeroDelta.LogMessage -match 'ExitCode: 0')
+) "Format-WinSxsCleanupSummary reports CBS pruned/removed counts and explains 0 MB immediate C: delta"
+
+$sumPositive = Format-WinSxsCleanupSummary -ExitCode 3010 -ReclaimedText "1.25 GB" -FreeDeltaBytes ([int64]1342177280) -CbsSummary $cbsParsed -SystemDriveLabel "C:"
+Assert-True (
+    ($sumPositive.LogMessage -match 'ExitCode: 3010') -and
+    ($sumPositive.LogMessage -match 'reboot required to finish reclaiming space') -and
+    ($sumPositive.LogMessage -match 'System drive space reclaimed: 1\.25 GB')
+) "Format-WinSxsCleanupSummary reports reclaimed space and reboot requirement on exit code 3010"
+
+$cbsEmptyParsed = Parse-WinSxsCbsCleanupLines -CbsLines @("2026-12-26 15:00:03, Info CBS Unrelated line")
+$sumFallback = Format-WinSxsCleanupSummary -ExitCode 0 -ReclaimedText "0.0 MB (within normal background OS activity)" -FreeDeltaBytes 0 -CbsSummary $cbsEmptyParsed -SystemDriveLabel "C:"
+Assert-True (
+    (-not $cbsEmptyParsed.FoundSummary) -and
+    ($sumFallback.ConsoleMessage -match 'System drive space reclaimed: 0\.0 MB')
+) "Format-WinSxsCleanupSummary falls back cleanly when CBS summary lines are absent"
+
+$mockCbsDir = Join-Path $env:TEMP ("windetox_winsxs_cbs_" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $mockCbsDir -Force | Out-Null
+try {
+    $runStart = Get-Date
+    $tsStr = $runStart.AddSeconds(1).ToString("yyyy-MM-dd HH:mm:ss")
+    $oldTsStr = $runStart.AddMinutes(-10).ToString("yyyy-MM-dd HH:mm:ss")
+    $mockCbsFile = Join-Path $mockCbsDir "CBS.log"
+    $mockPersist = Join-Path $mockCbsDir "CbsPersist_20261226150005.log"
+    [System.IO.File]::WriteAllText($mockCbsFile, "$oldTsStr, Info CBS Maint: Deepclean: packages pruned: 999`r`n$tsStr, Info CBS Maint: Deepclean: packages pruned: 12`r`n$tsStr, Info CBS Maint: Deepclean: packages removed: 2`r`n$tsStr, Info CBS Scavenge: Completed, disposition: 0X1`r`n", [System.Text.Encoding]::UTF8)
+    $directRes = Get-WinSxsCbsCleanupOutcome -StartTime $runStart -StartOffset 0 -CbsLogDir $mockCbsDir
+    Assert-True ($directRes.FoundSummary -and ($directRes.PackagesPruned -eq 12) -and ($directRes.PackagesRemoved -eq 2) -and $directRes.ScavengeCompleted) "Get-WinSxsCbsCleanupOutcome reads current-run CBS.log entries and ignores older lines"
+
+    # Simulate CBS.log rotation into CbsPersist_*.log right after cleanup
+    [System.IO.File]::WriteAllText($mockCbsFile, "$tsStr, Info CBS Fresh rotated log with no Maint summary`r`n", [System.Text.Encoding]::UTF8)
+    [System.IO.File]::WriteAllText($mockPersist, "$tsStr, Info CBS Maint: Deepclean: packages pruned: 113`r`n$tsStr, Info CBS Maint: Deepclean: packages removed: 1`r`n$tsStr, Info CBS Scavenge: Completed, disposition: 0X1`r`n", [System.Text.Encoding]::UTF8)
+    $rotRes = Get-WinSxsCbsCleanupOutcome -StartTime $runStart -StartOffset 5000 -CbsLogDir $mockCbsDir
+    Assert-True ($rotRes.FoundSummary -and ($rotRes.PackagesPruned -eq 113) -and ($rotRes.PackagesRemoved -eq 1) -and $rotRes.ScavengeCompleted) "Get-WinSxsCbsCleanupOutcome falls back to rotated CbsPersist_*.log when CBS.log rotates mid-cleanup"
+} finally {
+    Remove-Item -LiteralPath $mockCbsDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+$rawScriptText = [System.IO.File]::ReadAllText($scriptPath)
+Assert-True (
+    ($rawScriptText -match 'Reclaimable Packages: \{2\}') -and
+    ($rawScriptText -match 'Get-WinSxsCbsCleanupOutcome') -and
+    ($rawScriptText -match 'Format-WinSxsCleanupSummary')
+) "Task 5A WinSxS cleanup displays Reclaimable Packages and reports CBS deep-clean/scavenge results"
 
 # 8b. Verify WinGet modified portable package detection & targeted --force retry wiring
 $wgPendingSample = @(

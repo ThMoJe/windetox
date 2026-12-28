@@ -235,7 +235,7 @@ Sub-options and `GROUP: Advanced` start collapsed (`+`) so the entire 22-row sta
   Reclaims unused host NTFS disk space from sparse WSL2 `ext4.vhdx` virtual disks using built-in `diskpart.exe` (`attach vdisk readonly` / `compact vdisk` / `detach vdisk`), working on both Windows 11 Home and Pro without requiring Hyper-V `Optimize-VHD`. Detects running Docker Desktop sessions so active containers are never forcibly shut down, and runs right before **SSD Re-TRIM Optimization** so freed host SSD blocks are trimmed immediately.
 
 * **WinSxS Component Store Cleanup (`Advanced`):**
-  Runs `dism.exe /Online /Cleanup-Image /AnalyzeComponentStore /English` first (with a live progress heartbeat), logs WinSxS store and backup sizes, and runs `/StartComponentCleanup` only when Windows reports cleanup is recommended.
+  Runs `dism.exe /Online /Cleanup-Image /AnalyzeComponentStore /English` first (with a live progress heartbeat), displays WinSxS store size, backup size, and reclaimable package count, and runs `/StartComponentCleanup` only when Windows reports cleanup is recommended. On completion, parses `CBS.log` (with rotated `CbsPersist_*.log` fallback) to report the exact number of packages pruned/removed alongside system drive space reclaimed.
 
 ---
 
